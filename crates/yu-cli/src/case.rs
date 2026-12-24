@@ -602,6 +602,12 @@ fn run_case(
     let display_json = engine
         .display_json()
         .ok_or_else(|| Failure::runtime("用例没有产出帧"))?;
+    if std::env::var_os("YU_CASE_DUMP_DISPLAY").is_some() {
+        let _ = std::fs::write(
+            format!("target/tmp/display-{}.json", spec.name),
+            display_json.as_bytes(),
+        );
+    }
     let surface = engine
         .last_surface()
         .ok_or_else(|| Failure::runtime("用例没有产出像素"))?;

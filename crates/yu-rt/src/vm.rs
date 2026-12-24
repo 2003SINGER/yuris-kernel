@@ -45,6 +45,8 @@ use crate::task::{
 use crate::value::{ElemType, Value, VarRef, VarSpace, VariableStore};
 
 pub(crate) mod handlers;
+mod fastpath;
+mod native;
 pub use handlers::HandlerKind;
 
 /// 事件队列默认容量(任务书 E R10)。按每帧数千事件的量级留足余量,
@@ -389,6 +391,47 @@ pub struct IfFrame {
     pub loop_depth: usize,
 }
 
+/// `IF` 实际分支方向统计快照（诊断用；`YURIS_IF_STATS=1`）。
+///
+/// 计数是 `op_if` 真正到达方向判定的 IF 次数，不是静态 IF 数；`false_ifend`
+/// 是 S1 `IF(false)→相邻 IFEND` 的可融合候选数（且仅 `else_pc == 0` 的形态）。
+/// 这些只是计数，不包含时间。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IfStats {
+    /// 成功求值并完成方向判定的 IF 次数。
+    pub total: u64,
+    /// 条件为真（走进 then 体）。
+    pub taken: u64,
+    /// 条件为真且带 ELSE 目标（`else_pc != 0`）。
+    pub taken_with_else: u64,
+    /// 条件为真且无 ELSE 目标（`else_pc == 0`）。
+    pub taken_no_else: u64,
+    /// 条件为假且 `else_pc != 0`（跳 ELSE 体，不是 S1 候选）。
+    pub false_else: u64,
+    /// 条件为假、`else_pc == 0`、且出口目标组是 `IFEND`（S1 候选）。
+    pub false_ifend: u64,
+    /// 条件为假、`else_pc == 0`、但出口目标不是 `IFEND`（不可融合）。
+    pub false_other: u64,
+    /// 条件为假且 `else_pc == 0 && end_pc == 0`（原解释器 Fatal 形态）。
+    pub false_error: u64,
+    /// 统计窗口内 S1 实际融合命中的次数。
+    pub skip_hits: u64,
+}
+
+impl IfStats {
+    fn add_from(&mut self, other: &IfStats) {
+        self.total = self.total.saturating_add(other.total);
+        self.taken = self.taken.saturating_add(other.taken);
+        self.taken_with_else = self.taken_with_else.saturating_add(other.taken_with_else);
+        self.taken_no_else = self.taken_no_else.saturating_add(other.taken_no_else);
+        self.false_else = self.false_else.saturating_add(other.false_else);
+        self.false_ifend = self.false_ifend.saturating_add(other.false_ifend);
+        self.false_other = self.false_other.saturating_add(other.false_other);
+        self.false_error = self.false_error.saturating_add(other.false_error);
+        self.skip_hits = self.skip_hits.saturating_add(other.skip_hits);
+    }
+}
+
 /// `LOOP` 帧(引擎循环栈帧 0x20 字节;§3.13)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoopFrame {
@@ -465,6 +508,9 @@ pub struct Cmd {
     /// 非 `VARACT` 恒 `None`。参数名来自工程 ysc 表,启动后不变 ⇒ 站点级
     /// 静态事实可缓存。
     pub varact_plan: Option<VaractPlan>,
+    /// 静态判定：这是 `IF`，`else_pc == 0`，且出口 `end_pc` 处的组是
+    /// `IFEND`。`fill_cmd` 建站点缓存时算一次；S1 快速弹栈用。
+    pub if_false_target_ifend: bool,
 }
 
 /// `VARACT` 的参数名计划(按 ysc 参数名解析一次;槽号在版本间会位移,
@@ -602,6 +648,9 @@ pub struct Vm {
     exec_slot: Option<(String, Box<ExecState>)>,
     /// `exec_slot` 对应任务的创建序号(按 u64 比较,替代逐命令的 ID 字符串比较)。
     exec_slot_seq: u64,
+    /// Diagnostic/incremental optimization: batch consecutive Continue steps
+    /// inside the VM (`YURIS_PUMP=1`; default off -> historical one-command pump).
+    pump_batch: bool,
     input: InputState,
     binding: InputBinding,
     /// 图形域同步宿主(可选;安装后负责 INFO 查询与状态同步)。
@@ -662,6 +711,61 @@ pub struct Vm {
     /// `MATH[RND]` 的 MT19937(DIV-RT-014)。
     rng: crate::rng::Mt19937,
     record_events: bool,
+    /// Opt-in guarded loop fast paths for the WSL experiment
+    /// (`YURIS_FAST_LOOPS=1|on`). Default off; see `vm/fastpath.rs`.
+    fast_loops: bool,
+    /// Diagnostic: allow guarded fast paths while VM profiling is on. Used to
+    /// profile the *residual* interpreted commands only; never for timing.
+    fast_loops_profile: bool,
+    /// Diagnostic: print each guarded loop site on first hit (`stderr`).
+    fast_loops_debug: bool,
+    /// Bitmask of guarded sites already printed by `fast_loops_debug`.
+    fast_loops_logged: u32,
+    /// Opt-in generic S1 superinstruction (`YURIS_IF_SKIP=1|on`, default off):
+    /// `IF(false)` with no ELSE whose exit target is an adjacent `IFEND` pops
+    /// the if-frame and continues at `end_pc + 1` in one dispatch.
+    if_skip: bool,
+    /// Diagnostic: allow S1 while the per-command profiler is on (residual
+    /// profile only; never for timing).
+    if_skip_profile: bool,
+    /// Diagnostic: print the first S1 fusion per `(script, pc, end_pc)` site.
+    if_skip_debug: bool,
+    /// Sites already printed by `if_skip_debug`.
+    if_skip_logged: rustc_hash::FxHashSet<(u32, u32, u32)>,
+    /// Cumulative S1 fusions (always counted; one add per fused IF).
+    if_skip_hits: u64,
+    /// Diagnostic IF branch-direction counters (`YURIS_IF_STATS=1|on`).
+    if_stats_enabled: bool,
+    /// Also print one `[ifstats]` line per tick and candidate sites at drop.
+    if_stats_print: bool,
+    /// Number of `tick`/`tick_at` calls since boot (per-tick log ordinal).
+    if_stats_ticks: u64,
+    /// Counters for the current tick (reset in `if_stats_begin_tick`).
+    if_stats_cur: IfStats,
+    /// Cumulative counters (read by `if_stats_snapshot`).
+    if_stats_cum: IfStats,
+    /// Candidate site hits `(script_id, cmd.pc, end_pc) -> false_ifend hits`.
+    if_stats_candidate_sites: rustc_hash::FxHashMap<(u32, u32, u32), u64>,
+    /// Cached `(script_id, script content fingerprint)` for the guarded
+    /// `es_sprite.yst` fast paths. `None` until the first identity check.
+    fast_identity: Option<(u32, u64)>,
+    /// Same content-bound identity cache for the `es_button.yst` fast paths.
+    fast_button_identity: Option<(u32, u64)>,
+    /// Whole-function native dispatch (fast4 P0; default off; see `vm/native.rs`).
+    native_cfg: native::NativeConfig,
+    /// `(script_id, native kind, binding_index)` -> `(whole_fp, body_fp)`
+    /// identity cache.  The kind is needed because one script can host several
+    /// registered functions.
+    native_identity: BTreeMap<native::NativeIdentityKey, (u64, u64)>,
+    /// Shadow plan awaiting comparison at the exit pc (interpreter still runs).
+    native_shadow_pending: Option<native::ShadowPending>,
+    /// XYREF3 shadow comparison state (separate from KEYCHECK's pending).
+    native_xyref3_pending: Option<native::Xyref3ShadowPending>,
+    native_stats: native::NativeStats,
+    /// Mirror of the scheduler pump cap. Guarded loop fast paths collapse
+    /// several interpreted commands at once, so they are disabled while a
+    /// cap is active to keep the per-pump yield point exact.
+    pump_cap: Option<usize>,
     /// opcode → 处理器类别表(启动期按工程 yscm 名字解析)。
     handler_of: Vec<crate::vm::handlers::HandlerKind>,
     /// `(opcode, 参数槽)` → (1 基编号, 目标类型):启动期从工程 ysc 表解析一次。
@@ -733,6 +837,10 @@ pub struct Vm {
     /// 开启后每条命令两次 `Instant` 采样,只用于定位启动/场景切换卡顿,
     /// 不进正常路径。
     prof_commands: bool,
+    /// Diagnostic whole-function profiler switch (`YURIS_FN_PROFILE`, or
+    /// `set_fn_profile`; mirrors the diag/fnprof branch).  Native MOUSECHECK
+    /// is disabled while this is on so fnprof/p3 measurements stay clean.
+    fn_profile: bool,
     /// 采样窗口内每条 opcode 的累计纳秒(`prof_commands` 为 false 时不写)。
     /// **按 1/32 抽样并折算**:逐条 `Instant` 本身要 ~0.2µs,原实现把测量
     /// 开销算进了命令成本(LET 显示 0.21µs 里大半是采样器自己的开销)。
@@ -971,6 +1079,10 @@ impl Vm {
             exec: rustc_hash::FxHashMap::default(),
             exec_slot: None,
             exec_slot_seq: u64::MAX,
+            pump_batch: matches!(
+                std::env::var("YURIS_PUMP").as_deref(),
+                Ok("1") | Ok("on") | Ok("true") | Ok("yes")
+            ),
             input: InputState::new(),
             binding,
             graphics_host: None,
@@ -1009,6 +1121,53 @@ impl Vm {
             disk_free_bytes: cfg.disk_free_bytes,
             rng: crate::rng::Mt19937::new(cfg.rng_seed),
             record_events: cfg.record_events,
+            fast_loops: matches!(
+                std::env::var("YURIS_FAST_LOOPS").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            fast_loops_profile: matches!(
+                std::env::var("YURIS_FAST_LOOPS_PROFILE").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            fast_loops_debug: matches!(
+                std::env::var("YURIS_FAST_LOOPS_DEBUG").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            fast_loops_logged: 0,
+            if_skip: matches!(
+                std::env::var("YURIS_IF_SKIP").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            if_skip_profile: matches!(
+                std::env::var("YURIS_IF_SKIP_PROFILE").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            if_skip_debug: matches!(
+                std::env::var("YURIS_IF_SKIP_DEBUG").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            if_skip_logged: rustc_hash::FxHashSet::default(),
+            if_skip_hits: 0,
+            if_stats_enabled: matches!(
+                std::env::var("YURIS_IF_STATS").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            if_stats_print: matches!(
+                std::env::var("YURIS_IF_STATS").as_deref(),
+                Ok("1") | Ok("on")
+            ),
+            if_stats_ticks: 0,
+            if_stats_cur: IfStats::default(),
+            if_stats_cum: IfStats::default(),
+            if_stats_candidate_sites: rustc_hash::FxHashMap::default(),
+            fast_identity: None,
+            fast_button_identity: None,
+            native_cfg: native::NativeConfig::from_env(),
+            native_identity: BTreeMap::new(),
+            native_shadow_pending: None,
+            native_xyref3_pending: None,
+            native_stats: native::NativeStats::default(),
+            pump_cap: None,
             handler_of,
             param_plans,
             cmd_cache: Vec::new(),
@@ -1032,6 +1191,10 @@ impl Vm {
             command_hits,
             hit_mark: vec![0u64; handler_len],
             prof_commands: false,
+            fn_profile: matches!(
+                std::env::var("YURIS_FN_PROFILE").as_deref(),
+                Ok("1") | Ok("on") | Ok("true") | Ok("yes")
+            ),
             prof_ns: vec![0u64; handler_len],
             prof_calls: 0,
             prof_sample: 32,
@@ -2243,6 +2406,69 @@ impl Vm {
         self.prof_commands = on;
     }
 
+    /// Enable/disable the diagnostic whole-function profiler switch.  This
+    /// branch has no profiler of its own; the flag mirrors the diag/fnprof
+    /// branch so native MOUSECHECK stays gated identically after merging.
+    pub fn set_fn_profile(&mut self, on: bool) {
+        self.fn_profile = on;
+    }
+
+    /// Opt-in generic S1 gate (`YURIS_IF_SKIP=1|on` at boot; tests/diagnostics
+    /// may call this setter directly). Default off.
+    pub fn set_if_skip(&mut self, on: bool) {
+        self.if_skip = on;
+    }
+
+    /// S1 是否真正生效：与 fast3 快路径同族 gate（`vm/fastpath.rs:210-217`）：
+    /// `YURIS_IF_SKIP` 开、非 record_events、非逐条 profile（诊断 override
+    /// `YURIS_IF_SKIP_PROFILE=1` 除外）、无 pump_cap、无 other 工位。
+    pub fn if_skip_effective(&self) -> bool {
+        self.if_skip
+            && !self.record_events
+            && (!self.prof_commands || self.if_skip_profile)
+            && self.pump_cap.is_none()
+            && self.other.is_none()
+    }
+
+    /// 累计 S1 融合次数（诊断/测试）。
+    pub fn if_skip_hits(&self) -> u64 {
+        self.if_skip_hits
+    }
+
+    /// 打开 IF 分支方向计数（不打印；测试/探针用）。命令行探针用
+    /// `YURIS_IF_STATS=1|on`（会额外按 tick 打 `[ifstats]` 行）。
+    pub fn set_if_stats(&mut self, on: bool) {
+        self.if_stats_enabled = on;
+    }
+
+    /// 取累计 IF 方向统计（自 boot 或上次 reset 起；只含统计开关开启期间）。
+    pub fn if_stats_snapshot(&self) -> IfStats {
+        self.if_stats_cum
+    }
+
+    /// 清空 IF 方向统计（累计/当前 tick/候选站点）。
+    pub fn if_stats_reset(&mut self) {
+        self.if_stats_ticks = 0;
+        self.if_stats_cur = IfStats::default();
+        self.if_stats_cum = IfStats::default();
+        self.if_stats_candidate_sites.clear();
+    }
+
+    /// 诊断:运行中任务的块状态
+    /// `(base_a, if_stack.len(), loops.len(), 最近 loop counter)`。
+    /// 只读；用于单测确认 `IF(false)→IFEND` 融合后 `base_a`/`if_stack` 与
+    /// 解释器路径逐项一致。任务已结束时返回 None。
+    pub fn block_state(&self, task_id: &str) -> Option<(u8, usize, usize, Option<i64>)> {
+        self.exec_of(task_id).map(|st| {
+            (
+                st.base_a,
+                st.if_stack.len(),
+                st.loops.len(),
+                st.loops.last().map(|l| l.counter),
+            )
+        })
+    }
+
     /// 取走采样窗口内的命令耗时,按累计纳秒降序。
     ///
     /// 返回 `(rows, total_ns)`;`rows` 每项 `(命令名, 命中数, 累计纳秒)`。
@@ -2291,8 +2517,40 @@ impl Vm {
 
     // ---------------------------------------------------------- 帧推进
 
+    fn if_stats_begin_tick(&mut self) {
+        if self.if_stats_enabled {
+            self.if_stats_ticks = self.if_stats_ticks.wrapping_add(1);
+            self.if_stats_cur = IfStats::default();
+        }
+    }
+
+    fn if_stats_finish_tick(&mut self) {
+        if !self.if_stats_enabled {
+            return;
+        }
+        self.if_stats_cum.add_from(&self.if_stats_cur);
+        if self.if_stats_print {
+            let s = self.if_stats_cur;
+            eprintln!(
+                "[ifstats] tick={} gfx_frame={} total={} taken={} taken_else={} taken_no_else={} false_else={} false_ifend={} false_other={} false_err={} skip={}",
+                self.if_stats_ticks,
+                self.frame,
+                s.total,
+                s.taken,
+                s.taken_with_else,
+                s.taken_no_else,
+                s.false_else,
+                s.false_ifend,
+                s.false_other,
+                s.false_error,
+                s.skip_hits
+            );
+        }
+    }
+
     /// 推进一个 vsync 链(输入 → 调度器 → 推进注入时钟)。
     pub fn tick(&mut self, timeline: &InputTimeline) -> ChainReport {
+        self.if_stats_begin_tick();
         let next_frame = self.scheduler.frame().wrapping_add(1);
         self.input.advance(next_frame, timeline);
         self.frame = next_frame;
@@ -2309,6 +2567,7 @@ impl Vm {
         // 帧时长:0 fps 时退回配置的 frame_ms(引擎除零守护)。
         let step = 1000u32.checked_div(self.fps).unwrap_or(self.frame_ms); // silent-ok: 0 fps 用 frame_ms
         self.now_ms = self.now_ms.wrapping_add(step);
+        self.if_stats_finish_tick();
         report
     }
 
@@ -2316,11 +2575,13 @@ impl Vm {
     /// 只影响调度让出点,不改变任何命令语义;但会改变脚本的帧原子性
     /// (DIV-HOST-002)。
     pub fn set_pump_cap(&mut self, cap: Option<usize>) {
+        self.pump_cap = cap;
         self.scheduler.set_pump_cap(cap);
     }
 
     /// 时钟严格固定的单帧(对拍/测试)。
     pub fn tick_at(&mut self, now_ms: u32, timeline: &InputTimeline) -> ChainReport {
+        self.if_stats_begin_tick();
         let next_frame = self.scheduler.frame().wrapping_add(1);
         self.input.advance(next_frame, timeline);
         self.now_ms = now_ms;
@@ -2350,6 +2611,7 @@ impl Vm {
         let mut sched = std::mem::take(&mut self.scheduler);
         let report = sched.tick_frame(self, now_ms);
         self.scheduler = sched;
+        self.if_stats_finish_tick();
         report
     }
 
@@ -2389,6 +2651,11 @@ impl Vm {
         name: &str,
         args: Vec<crate::event::ArgValue>,
     ) {
+        // XYREF3 shadow: record the interpreter's actual CG DomainCalls while
+        // a comparison window is open (before applying; side effects unchanged).
+        if self.native_xyref3_pending.is_some() {
+            self.capture_xyref3_shadow(domain, name, &args);
+        }
         if !self.record_events
             && matches!(
                 domain,
@@ -2785,6 +3052,25 @@ impl Vm {
         cmd.name.clear();
         cmd.name.push_str(name);
         cmd.pc = st.pc;
+        // S1 静态形态（站点级，只算一次）：`IF` + `else_pc == 0` + 出口组
+        // 的 opcode 是 `IFEND`。opcode 数值按工程 yscm 名字解析，不写死。
+        cmd.if_false_target_ifend = name == "IF"
+            && cmd.windows.get(1).is_some_and(|w| w.rec.length == 0)
+            && cmd.windows.get(2).is_some_and(|w| {
+                let end_pc = w.rec.length;
+                end_pc != 0
+                    && self
+                        .tables
+                        .boot
+                        .yscm
+                        .index_of("IFEND")
+                        .and_then(|op| u8::try_from(op).ok())
+                        .is_some_and(|op| {
+                            script
+                                .group(end_pc as usize)
+                                .is_some_and(|group| group.opcode == op)
+                        })
+            });
         // `VARACT` 的参数名计划:站点级静态事实,执行期不再逐次扫描参数名。
         cmd.varact_plan = (name == "VARACT")
             .then(|| handlers::build_varact_plan(&cmd.param_names, &cmd.windows));
@@ -3397,37 +3683,14 @@ impl VarAccess for VmAccess<'_> {
     }
 }
 
-impl TaskExecutor for Vm {
-    fn begin_logical_frame(&mut self, frame: u64) {
-        self.frame = frame;
-        let (x, y) = self.input.cursor();
-        if let Some(host) = self.graphics_host.as_mut() {
-            host.set_pointer(x, y);
-        }
-        self.emit(VmEvent::FrameStart { frame });
-    }
-
-    fn end_logical_frame(&mut self, frame: u64) {
-        // architecture §3 / A3:一帧事件以 `FrameStart` 开始、`FrameEnd` 结束。
-        self.emit(VmEvent::FrameEnd { frame });
-    }
-
-    fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String> {
-        // 同一任务连续推进时执行位留在 `exec_slot`;首次/换任务才查表。
-        // 按调度器创建序号(`u64`)比较,不再逐命令比较 ID 字符串(#47)。
-        let cached = self.exec_slot.is_some() && self.exec_slot_seq == task.seq;
-        if !cached {
-            self.flush_exec_slot();
-            let Some((id, st)) = self.exec.remove_entry(&task.id) else {
-                return Ok(StepOutcome::Finish);
-            };
-            self.exec_slot = Some((id, st));
-            self.exec_slot_seq = task.seq;
-        }
-        // 执行位必须临时移出 `self`,才能同时借 `&mut self` 跑脚本。
-        // 装箱后这次移动只有指针 + 键,不再是 700B 整块。
-        let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
-        let res = self.step_one(&mut st, task);
+impl Vm {
+    fn step_loaded(
+        &mut self,
+        task: &mut TaskNode,
+        id: &str,
+        st: &mut ExecState,
+    ) -> Result<StepOutcome, String> {
+        let res = self.step_one(st, task);
         // 同步任务记录(pc/脚本号;引擎 `task+0x20/+0x3c`)。
         task.pc = st.pc;
         task.script_id = st.script_id;
@@ -3438,14 +3701,10 @@ impl TaskExecutor for Vm {
                 // 执行位与 `TaskFinish` 事件口径与基帧 RETURN 一致。
                 let finishing =
                     matches!(out, StepOutcome::Finish | StepOutcome::ExitProgram { .. });
-                if !finishing {
-                    self.exec_slot = Some((id, st));
-                    // 文本行尾让出:任务级等待(引擎 `task+9`)由调度器记录,
-                    // 推进输入出现时清标志(REA 0x44c451 / 0x4046fc)。
-                } else {
+                if finishing {
                     self.emit(VmEvent::TaskFinish {
                         frame: self.frame,
-                        id: id.clone(),
+                        id: id.to_string(),
                     });
                 }
                 Ok(out)
@@ -3476,15 +3735,136 @@ impl TaskExecutor for Vm {
                 if recoverable {
                     // `Unimplemented`/`Recoverable` = 挂号留痕后**继续**执行下一条
                     // (该命令按未实装处理,无副作用)。architecture §8。
-                    self.exec_slot = Some((id, st));
                     Ok(StepOutcome::Continue)
                 } else {
                     // `Fatal`:任务终止(官方继续策略未取证 ⇒ DIV-RT-005)。
                     self.events.push(VmEvent::TaskFinish {
                         frame: self.frame,
-                        id: id.clone(),
+                        id: id.to_string(),
                     });
                     Err(e.to_string())
+                }
+            }
+        }
+    }
+
+}
+
+impl TaskExecutor for Vm {
+    fn begin_logical_frame(&mut self, frame: u64) {
+        self.frame = frame;
+        let (x, y) = self.input.cursor();
+        if let Some(host) = self.graphics_host.as_mut() {
+            host.set_pointer(x, y);
+        }
+        self.emit(VmEvent::FrameStart { frame });
+    }
+
+    fn end_logical_frame(&mut self, frame: u64) {
+        // architecture §3 / A3:一帧事件以 `FrameStart` 开始、`FrameEnd` 结束。
+        self.emit(VmEvent::FrameEnd { frame });
+    }
+
+    fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String> {
+        // 同一任务连续推进时执行位留在 `exec_slot`;首次/换任务才查表。
+        // 按调度器创建序号(`u64`)比较,不再逐命令比较 ID 字符串(#47)。
+        let cached = self.exec_slot.is_some() && self.exec_slot_seq == task.seq;
+        if !cached {
+            self.flush_exec_slot();
+            let Some((id, st)) = self.exec.remove_entry(&task.id) else {
+                return Ok(StepOutcome::Finish);
+            };
+            self.exec_slot = Some((id, st));
+            self.exec_slot_seq = task.seq;
+        }
+        // 执行位必须临时移出 `self`,才能同时借 `&mut self` 跑脚本。
+        // 装箱后这次移动只有指针 + 键,不再是 700B 整块。
+        let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
+        let res = self.step_loaded(task, &id, &mut st);
+        let restore = match &res {
+            Ok(out) => !matches!(out, StepOutcome::Finish | StepOutcome::ExitProgram { .. }),
+            Err(_) => false,
+        };
+        if restore {
+            // 文本行尾让出:任务级等待(引擎 `task+9`)由调度器记录,
+            // 推进输入出现时清标志(REA 0x44c451 / 0x4046fc)。
+            self.exec_slot = Some((id, st));
+        }
+        res
+    }
+
+    fn pump_commands_enabled(&self) -> bool {
+        self.pump_batch
+    }
+
+    fn pump_commands(&mut self, task: &mut TaskNode, max_steps: usize) -> crate::task::PumpBatch {
+        let limit = max_steps.max(1);
+        if !self.pump_batch {
+            let out = self.step_command(task);
+            let continue_steps = usize::from(matches!(&out, Ok(StepOutcome::Continue)));
+            return crate::task::PumpBatch {
+                outcome: out,
+                continue_steps,
+            };
+        }
+        // Hold the task's exec slot across the whole batch: avoids
+        // take/restore + cache lookup for every command inside the batch.
+        let cached = self.exec_slot.is_some() && self.exec_slot_seq == task.seq;
+        if !cached {
+            self.flush_exec_slot();
+            let Some((id, st)) = self.exec.remove_entry(&task.id) else {
+                return crate::task::PumpBatch {
+                    outcome: Ok(StepOutcome::Finish),
+                    continue_steps: 0,
+                };
+            };
+            self.exec_slot = Some((id, st));
+            self.exec_slot_seq = task.seq;
+        }
+        let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
+        let mut continue_steps = 0usize;
+        let mut executed = 0usize;
+        loop {
+            if executed >= limit {
+                self.exec_slot = Some((id, st));
+                return crate::task::PumpBatch {
+                    outcome: Ok(StepOutcome::Continue),
+                    continue_steps,
+                };
+            }
+            let out = self.step_loaded(task, &id, &mut st);
+            executed += 1;
+            match out {
+                Ok(StepOutcome::Continue) => {
+                    continue_steps += 1;
+                    // 有调度副作用(任务增删/启停、额外帧等)时立即交回
+                    // `pump_node` 处理;否则继续在 VM 内泵下一条 Continue。
+                    if !self.pending_effects.is_empty() || executed >= limit {
+                        self.exec_slot = Some((id, st));
+                        return crate::task::PumpBatch {
+                            outcome: Ok(StepOutcome::Continue),
+                            continue_steps,
+                        };
+                    }
+                }
+                Ok(out) => {
+                    let restore = !matches!(
+                        out,
+                        StepOutcome::Finish | StepOutcome::ExitProgram { .. }
+                    );
+                    if restore {
+                        self.exec_slot = Some((id, st));
+                    }
+                    return crate::task::PumpBatch {
+                        outcome: Ok(out),
+                        continue_steps,
+                    };
+                }
+                Err(e) => {
+                    return crate::task::PumpBatch {
+                        outcome: Err(e),
+                        continue_steps,
+                    };
                 }
             }
         }
@@ -3571,6 +3951,25 @@ impl Vm {
         }
         // 取指后先自增(引擎 §3.2b:先取后加;处理体写 pc 即跳转)。
         st.pc = st.pc.wrapping_add(1);
+        // Opt-in guarded loop fast paths (default off; see `vm/fastpath.rs`).
+        // Returning here means the entire loop, including its loop-frame
+        // bookkeeping, has been accounted for. Preconditions failed => None.
+        if let Some(out) = self.try_fast_loop(st, &cmd) {
+            return Ok(out);
+        }
+        // Whole-function native dispatch (fast4 P0). Default off; a matching
+        // binding executes the entry body natively and leaves the original
+        // RETURN at the exit pc to the interpreter. Shadow mode returns None
+        // (interpreter runs) and compares state at the exit pc.
+        if self.native_cfg.active()
+            && (self.native_shadow_pending.is_some()
+                || self.native_xyref3_pending.is_some()
+                || native::is_entry_pc(cmd.pc))
+        {
+            if let Some(out) = self.try_native_function(st, &cmd) {
+                return Ok(out);
+            }
+        }
         // 可选耗时采样:只包住 dispatch(取指/缓存命中是固定成本)。
         // 关闭时只多一次 bool 判断。
         // 抽样计时(1/32):`Instant::now()` 本身 ~20–25ns × 2,逐条计时会把
@@ -3684,6 +4083,28 @@ fn build_param_plans(
                 .collect()
         })
         .collect()
+}
+
+/// `YURIS_IF_STATS=1` 的候选站点输出：在进程正常退出（Vm 析构）时打印
+/// 本次统计窗口内所有 `false_ifend` 站点，按次数降序取前 30。
+impl Drop for Vm {
+    fn drop(&mut self) {
+        if !self.if_stats_print || self.if_stats_candidate_sites.is_empty() {
+            return;
+        }
+        let mut rows: Vec<(u64, u32, u32, u32)> = self
+            .if_stats_candidate_sites
+            .iter()
+            .map(|(&(script, pc, end), &hits)| (hits, script, pc, end))
+            .collect();
+        rows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| (a.1, a.2, a.3).cmp(&(b.1, b.2, b.3)))
+        });
+        for (hits, script, pc, end) in rows.into_iter().take(30) {
+            eprintln!("[ifstats-site] script={script} pc={pc} end={end} hits={hits}");
+        }
+    }
 }
 
 #[cfg(test)]

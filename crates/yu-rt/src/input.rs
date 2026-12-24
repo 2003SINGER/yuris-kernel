@@ -495,7 +495,7 @@ impl Counter {
 ///   `1/0 → -1`、`1/1 → value+1`(`FUN_0041a4b8` + `0x801e84` 函数表);
 /// - `INPUT` 关闭某个源时**整段跳过**该源的计数器更新(状态冻结);
 /// - 脚本写输入变量按物理状态钳制(`FUN_00447014`),见 [`Counter::write`]。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputState {
     counters: BTreeMap<u16, Counter>,
     counts: BTreeMap<u16, i64>,

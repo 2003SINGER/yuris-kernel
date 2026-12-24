@@ -1359,3 +1359,44 @@ fn glyph_chain_survives_inline_size_and_tmp_text_accumulation() {
         "原地 SIZE5 的目标尺寸必须并入候选绘制尺寸"
     );
 }
+
+#[test]
+fn blur5_freezes_each_in_place_glyph_before_the_layer_is_cleared() {
+    let table = table();
+    let mut gfx = state();
+    let blur = || {
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("TMP")),
+                arg(&table, "CGACT", "BLUR5", i(1)),
+                arg(&table, "CGACT", "SET", i(7)),
+            ],
+        )
+    };
+    gfx.consume_events(&[
+        frame_start(1),
+        create(&table, "TMP", "mask", 1, 256),
+        text_on(&table, "TMP", "A", 4),
+        blur(),
+        text_on(&table, "TMP", "B", 4),
+        blur(),
+        blur(),
+    ]);
+    let frame = gfx.frame();
+    let masks: Vec<_> = frame.passes.iter().flat_map(|p| p.ops.iter()).filter_map(|op| {
+        match op {
+            Op::Image(image) if image.action.name() == "blur5" => Some(image),
+            _ => None,
+        }
+    }).collect();
+    assert_eq!(masks.len(), 3);
+    assert_eq!(masks[0].texts.len(), 1);
+    assert_eq!(masks[0].texts[0].bytes, b"A");
+    assert_eq!(masks[1].texts.len(), 1);
+    assert_eq!(masks[1].texts[0].bytes, b"B");
+    assert_ne!(masks[0].texts_signature, masks[1].texts_signature);
+    assert!(masks[2].texts.is_empty());
+    assert!(frame.text_draws.is_empty());
+}

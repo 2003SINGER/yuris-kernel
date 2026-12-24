@@ -477,8 +477,8 @@ pub struct ImageOp {
     /// 官方在命令体内已经完成像素运算,删除不撤销;延迟回放必须用这份快照
     /// 重建目标基面(见 [`ImageTargetBase`])。
     pub target_base: Option<ImageTargetBase>,
-    /// **命令执行时**源图层(`ID`)已登记的 `CGACT[TEXT]` 绘制项;只有跨层
-    /// 读取(`ID2` 存在且 ≠ `ID`)时冻结,原地加工为空。
+    /// **命令执行时**源图层(`ID`)已登记的 `CGACT[TEXT]` 绘制项。
+    /// 跨层读取及原地 BLUR5 都在加工前冻结。
     ///
     /// 官方 `CGACT` 的动作分派在命令处理体内读写**层像素表面**
     /// (`FUN_0042f809`,`[层+0x90]`;DIV-GFX-076 §1),`CGACT[TEXT]` 走同一

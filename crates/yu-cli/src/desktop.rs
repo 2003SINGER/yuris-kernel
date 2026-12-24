@@ -237,7 +237,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // 渲染/诊断参数(CLI 旗标 / 兼容环境变量 → 引擎参数)。
         tuning: host_tuning.render,
         gpu_backend: host_tuning.gpu_backend,
-        gpu_adapter: host_tuning.gpu_adapter,
+        gpu_adapter: host_tuning.gpu_adapter.clone(),
         // GPU 上下文由宿主自建(桌面不注入,走引擎内默认创建)。
         gpu_context: None,
         save_root,
@@ -284,73 +284,91 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 注意:**不要**把 `Engine::new` 的错误统一包装成「wgpu 后端启动失败」——
     // boot(表/数据入口)也在这条路径上,缺 `ysbin/*.ybn` 与 GPU 无关;
     // wgpu 初始化失败自带「wgpu 初始化失败 + 可改用 --backend soft」文案。
-    let mut engine = Engine::new(project.clone(), options.clone())?;
-    // `REGINFO`:只有真实桌面进程才读 Windows 注册表;headless/case 不装,
-    // 走官方失败默认值(确定性)。
-    engine.set_registry_host(Box::new(yu_host_desktop::registry::SystemRegistry));
-    // 平台音频端口:cpal 回调即时钟(`AudioOut`;headless 从不注入)。
-    if !no_sound {
-        match yu_host_desktop::SoundSink::open() {
-            Ok(sink) => engine.attach_audio(Box::new(sink)),
-            Err(error) => {
-                console.emit_host(
-                    yu_log::console::HostLevel::Warn,
-                    "sound",
-                    &format!("设备输出未启用: {error}"),
-                );
+    let host_opts = yu_host_desktop::HostOptions {
+        title: title_override.clone().unwrap_or_else(|| "YU-RIS".to_string()),
+        icon: None,
+        width,
+        height,
+        fps,
+        frames,
+        shot,
+        fullscreen,
+        pixel,
+        debug_ui,
+        script,
+        panic_selftest,
+        frame_stats,
+        profile_frames,
+        spike_log,
+        spike_ms,
+        profile_commands,
+        pump_cap,
+        max_step_ms,
+        fixed_step,
+        console: Some(console.clone()),
+        step_frames,
+        capture_dir,
+        start_paused,
+        step_to,
+        record,
+        res_probe,
+        spl_probe,
+    };
+
+    let init_console = console.clone();
+    let init_engine = move |gpu_ctx: Option<yu_backend_wgpu::GpuContext>| {
+        let mut opts = options;
+        opts.gpu_context = gpu_ctx;
+        let mut engine = Engine::new(project.clone(), opts).map_err(|e| e.to_string())?;
+        // `REGINFO`:只有真实桌面进程才读 Windows 注册表;headless/case 不装,
+        // 走官方失败默认值(确定性)。
+        engine.set_registry_host(Box::new(yu_host_desktop::registry::SystemRegistry));
+        // 平台音频端口:cpal 回调即时钟(`AudioOut`;headless 从不注入)。
+        if !no_sound {
+            match yu_host_desktop::SoundSink::open() {
+                Ok(sink) => engine.attach_audio(Box::new(sink)),
+                Err(error) => {
+                    init_console.emit_host(
+                        yu_log::console::HostLevel::Warn,
+                        "sound",
+                        &format!("设备输出未启用: {error}"),
+                    );
+                }
             }
         }
+        let identity = engine.identity();
+        let title = title_override.unwrap_or_else(|| engine.window_title());
+        let icon = identity.icon.clone();
+        init_console.emit_host(
+            yu_log::console::HostLevel::Info,
+            "host",
+            &format!(
+                "window: title=\"{title}\" icon={}",
+                match &icon {
+                    Some(icon) => format!("{}x{}", icon.width, icon.height),
+                    None => "none".to_string(),
+                }
+            ),
+        );
+        Ok((engine, title, icon))
+    };
+
+    if matches!(backend, Backend::Wgpu) && !reconcile {
+        let dev_opts = yu_backend_wgpu::DeviceOptions {
+            backends: host_tuning.gpu_backend.backends(),
+            adapter_name: host_tuning.gpu_adapter.clone(),
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        };
+        yu_host_desktop::run_lazy(Some(dev_opts), Box::new(init_engine), host_opts)
+            .map_err(|error| Failure::runtime(error))
+    } else {
+        let (engine, title, icon) = init_engine(None).map_err(|error| Failure::runtime(error))?;
+        let mut host_opts = host_opts;
+        host_opts.title = title;
+        host_opts.icon = icon;
+        yu_host_desktop::run(engine, host_opts).map_err(|error| Failure::runtime(error))
     }
-
-    let identity = engine.identity();
-    let title = title_override.unwrap_or_else(|| engine.window_title());
-    let icon = identity.icon.clone();
-    console.emit_host(
-        yu_log::console::HostLevel::Info,
-        "host",
-        &format!(
-            "window: title=\"{title}\" icon={}",
-            match &icon {
-                Some(icon) => format!("{}x{}", icon.width, icon.height),
-                None => "none".to_string(),
-            }
-        ),
-    );
-
-    yu_host_desktop::run(
-        engine,
-        yu_host_desktop::HostOptions {
-            title,
-            icon,
-            width,
-            height,
-            fps,
-            frames,
-            shot,
-            fullscreen,
-            pixel,
-            debug_ui,
-            script,
-            panic_selftest,
-            frame_stats,
-            profile_frames,
-            spike_log,
-            spike_ms,
-            profile_commands,
-            pump_cap,
-            max_step_ms,
-            fixed_step,
-            console: Some(console),
-            step_frames,
-            capture_dir,
-            start_paused,
-            step_to,
-            record,
-            res_probe,
-            spl_probe,
-        },
-    )
-    .map_err(|error| Failure::runtime(error))
 }
 
 /// 桌面面板「日志」页签的环形缓冲容量(明文无色;清空只影响面板)。

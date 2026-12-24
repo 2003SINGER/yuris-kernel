@@ -231,6 +231,38 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let n = max(1u, cnt);
         return pack(vec4<u32>(acc / vec3<u32>(n), px.w));
     }
+    // BLUR5 / BLUR6(alpha-aware): alpha-only 2-pass box, RGB zeroed.
+    // This is the native E-RIS dialogue-shadow semantics (BLUR5 SET=7).
+    if (u.mode == 21u || u.mode == 22u) {
+        let r = max(1, u.amount);
+        var alpha_sum = 0u;
+        var cnt = 0u;
+        if (u.mode == 21u) {
+            let lo = max(0, p.x - r);
+            let hi = min(d.x - 1, p.x + r);
+            var k = lo;
+            loop {
+                if (k > hi) { break; }
+                let q = load(vec2<i32>(k, p.y));
+                alpha_sum = alpha_sum + q.w;
+                cnt = cnt + 1u;
+                k = k + 1;
+            }
+        } else {
+            let lo = max(0, p.y - r);
+            let hi = min(d.y - 1, p.y + r);
+            var k = lo;
+            loop {
+                if (k > hi) { break; }
+                let q = load(vec2<i32>(p.x, k));
+                alpha_sum = alpha_sum + q.w;
+                cnt = cnt + 1u;
+                k = k + 1;
+            }
+        }
+        let n = max(1u, cnt);
+        return pack(vec4<u32>(0u, 0u, 0u, alpha_sum / n));
+    }
     // RASTER 族(16/17/18):`SET`=幅度、`SET2`=相位(度);位移向零截断;
     // 水平下标夹到 x1-1(官方原样)。`FUN_0042f809` 的 0x15/0x16 内联支
     // 与 `FUN_00431658`(variant 1/2/3)。

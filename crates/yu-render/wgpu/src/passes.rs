@@ -139,6 +139,9 @@ pub(crate) struct PlannedPass {
     pub clear_colors: Vec<(u64, [f32; 4])>,
     /// `true` = 保留目标现有内容(表面写入);`false` = 按 `clear` 清屏。
     pub load: bool,
+    /// 可选 scissor(像素 `(x,y,w,h)`):只重画脏矩形内的像素。
+    /// 仅 DirtyRect replay 的最小屏幕 overlay pass 使用;默认 None。
+    pub scissor: Option<(u32, u32, u32, u32)>,
 }
 
 /// 一次纹理区域复制(源/目标都是已存在的纹理 id)。

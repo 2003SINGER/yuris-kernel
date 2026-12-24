@@ -1243,13 +1243,11 @@ impl SaveState {
                         continue;
                     };
                     let raw = crate::image_block::encode(image, layout);
-                    // v555 缩略图块固定 zlib level 9(`78 da`),与容器
-                    // 变量块的 Snappy 层相互独立;官方样本逐字节验证。
-                    let body = if layout.is_v555() {
-                        yu_format::yssd::encode_block_body_zlib9(1, 1, 0, &raw)
-                    } else {
-                        yu_format::yssd::encode_block_body_with(codec, 1, 1, 0, &raw)
-                    };
+                    // 缩略图块固定 zlib level 9(`78 da`),与变量块的
+                    // Snappy 层独立。0.481 商业原档 block3 也是 `78 da`;
+                    // 之前只在 v555 走 zlib,0.481 写成 Snappy 会让 Windows
+                    // 原版弹 “Uncompress Error.” (实测)。
+                    let body = yu_format::yssd::encode_block_body_zlib9(1, 1, 0, &raw);
                     writer.set_block(fact.dno, body);
                 }
                 other => {

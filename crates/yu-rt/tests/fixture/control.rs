@@ -1159,3 +1159,512 @@ fn gosub_keeps_pint_and_pstr_groups_apart() {
         "$_PSTR(1) 保持 \"CMD\"(不被同编号 PINT 覆盖)"
     );
 }
+
+
+// ---------------------------------------------------------------- S1 IF-SKIP (task-15)
+
+/// 简单 S1 夹具：0 `IF[cond]` else=0 exit=2；1 `LET[@a=99]`；2 `IFEND`；
+/// 3 `LET[@b=2]`；4 `END`。
+fn if_skip_simple_fixture(cond: i64) -> ProjectBuilder {
+    let mut b = ProjectBuilder::new();
+    let a = with_int_var(&mut b, 0, 0);
+    let bv = with_int_var(&mut b, 1, 0);
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        GroupSpec::new(OP_IF)
+            .window(0, ex::i8_(cond as i8))
+            .jump(0)
+            .jump(2),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, a.id))
+            .window(0, ex::i8_(99)),
+        GroupSpec::new(OP_IFEND),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, bv.id))
+            .window(0, ex::i8_(2)),
+        GroupSpec::new(OP_END),
+    ]];
+    b
+}
+
+/// 非 IFEND 出口的（畸形/其它编译形态）夹具：IF(false) 的出口目标是 pc3 的
+/// `LET`，而不是 IFEND。S1 必须拒绝融合，行为与解释器一致。
+fn if_skip_non_ifend_fixture() -> ProjectBuilder {
+    let mut b = ProjectBuilder::new();
+    let a = with_int_var(&mut b, 0, 0);
+    let bv = with_int_var(&mut b, 1, 0);
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        GroupSpec::new(OP_IF)
+            .window(0, ex::i8_(0))
+            .jump(0)
+            .jump(3),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, a.id))
+            .window(0, ex::i8_(99)),
+        GroupSpec::new(OP_IFEND),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, bv.id))
+            .window(0, ex::i8_(2)),
+        GroupSpec::new(OP_END),
+    ]];
+    b
+}
+
+/// 嵌套：外层 `IF[1]`（真，深度1）→ 内层 `IF[0]`（假，无 ELSE，出口 IFEND
+/// pc4）→ `LET[@b=1]` → `WAIT 1`（让出，便于检查 if_stack/base_a）→ 外层
+/// IFEND → `LET[@c=2]` → END。
+fn if_skip_nested_fixture() -> ProjectBuilder {
+    let mut b = ProjectBuilder::new();
+    let a = with_int_var(&mut b, 0, 0);
+    let bv = with_int_var(&mut b, 1, 0);
+    let cv = with_int_var(&mut b, 2, 0);
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        // 0: IF[1] else=0 exit=7
+        GroupSpec::new(OP_IF)
+            .window(0, ex::i8_(1))
+            .jump(0)
+            .jump(7),
+        // 1: IF[0] else=0 exit=4  (S1 candidate)
+        GroupSpec::new(OP_IF)
+            .window(0, ex::i8_(0))
+            .jump(0)
+            .jump(4),
+        // 2: LET[@a=99] (inner body, skipped)
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, a.id))
+            .window(0, ex::i8_(99)),
+        // 3: LET[@a=98] (inner body, skipped)
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, a.id))
+            .window(0, ex::i8_(98)),
+        // 4: IFEND (inner; would be executed by interpreter)
+        GroupSpec::new(OP_IFEND),
+        // 5: LET[@b=1]
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, bv.id))
+            .window(0, ex::i8_(1)),
+        // 6: WAIT[FRAME=1]
+        GroupSpec::new(OP_WAIT).window(0, ex::i8_(1)),
+        // 7: IFEND (outer)
+        GroupSpec::new(OP_IFEND),
+        // 8: LET[@c=2]
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, cv.id))
+            .window(0, ex::i8_(2)),
+        // 9: END
+        GroupSpec::new(OP_END),
+    ]];
+    b
+}
+
+/// `LOOP 3` 包住 `IF[0]→IFEND`；循环体里写 `@last=@_LC`、`@sum+=@_LC`。
+/// 验证融合不改变 `@48`（`_LC`）与循环栈；预期 sum=1+2+3=6、last=3。
+fn if_skip_loop_lc_fixture() -> ProjectBuilder {
+    let mut b = ProjectBuilder::new();
+    let sum = with_int_var(&mut b, 0, 0);
+    let last = with_int_var(&mut b, 1, 0);
+    let mut probe = ProjectBuilder::new();
+    probe.sysvars = b.sysvars.clone();
+    let probe_src = probe.build();
+    let tables = yu_rt::TableSet::load(&probe_src, yu_rt::tables::DEFAULT_SCRIPT_KEY).unwrap();
+    let lc_id = tables.boot.sysvars.id("_LC").expect("_LC sysvar");
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        // 0: LOOP[SET=3] -> 6
+        GroupSpec::new(OP_LOOP).window(0, ex::i8_(3)).jump(6),
+        // 1: IF[0] else=0 exit=3 (S1 candidate)
+        GroupSpec::new(OP_IF)
+            .window(0, ex::i8_(0))
+            .jump(0)
+            .jump(3),
+        // 2: LET[@sum=99] (skipped)
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, sum.id))
+            .window(0, ex::i8_(99)),
+        // 3: IFEND
+        GroupSpec::new(OP_IFEND),
+        // 4: LET[@last=@_LC]
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, last.id))
+            .window(0, ex::get(0x40, lc_id)),
+        // 5: LET[@sum=@sum+@_LC]
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, sum.id))
+            .window(
+                0,
+                ex::cat(&[
+                    ex::get(0x40, sum.id),
+                    ex::get(0x40, lc_id),
+                    ex::op(0x2b),
+                ]),
+            ),
+        // 6: LOOPEND
+        GroupSpec::new(OP_LOOPEND),
+        // 7: END
+        GroupSpec::new(OP_END),
+    ]];
+    b
+}
+
+fn if_skip_int(vm: &Vm, offset: u16) -> i64 {
+    match vm.store().read(user_var(vm, offset), &[]).unwrap() {
+        Value::Int(value) => value,
+        other => panic!("expected Int, got {other:?}"),
+    }
+}
+
+fn boot_no_events(builder: ProjectBuilder) -> Vm {
+    let src = builder.build();
+    Vm::boot(
+        Box::new(src),
+        BootConfig {
+            record_events: false,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot")
+}
+
+#[test]
+fn if_skip_false_to_ifend_fuses_one_command() {
+    let mut base = boot_no_events(if_skip_simple_fixture(0));
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+    assert_eq!(base.if_skip_hits(), 0);
+    assert_eq!(if_skip_int(&base, 0), 0, "false: then 体不执行");
+    assert_eq!(if_skip_int(&base, 1), 2);
+
+    let mut fused = boot_no_events(if_skip_simple_fixture(0));
+    fused.set_if_skip(true);
+    assert!(fused.if_skip_effective(), "默认 gate 下 S1 应生效");
+    let r1 = fused.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(
+        r1.commands_pumped,
+        r0.commands_pumped - 1,
+        "IF(false)→IFEND 原为 IF+IFEND 两次 dispatch，融合后少 1 条"
+    );
+    assert_eq!(fused.if_skip_hits(), 1);
+    assert_eq!(if_skip_int(&fused, 0), 0);
+    assert_eq!(if_skip_int(&fused, 1), 2);
+}
+
+#[test]
+fn if_skip_true_branch_is_not_optimized() {
+    let mut base = boot_no_events(if_skip_simple_fixture(1));
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+    assert_eq!(if_skip_int(&base, 0), 99, "true: then 体执行");
+    assert_eq!(if_skip_int(&base, 1), 2);
+
+    let mut fused = boot_no_events(if_skip_simple_fixture(1));
+    fused.set_if_skip(true);
+    let r1 = fused.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(
+        r1.commands_pumped, r0.commands_pumped,
+        "true 分支不减少命令（只优化 false→IFEND）"
+    );
+    assert_eq!(fused.if_skip_hits(), 0);
+    assert_eq!(if_skip_int(&fused, 0), 99);
+    assert_eq!(if_skip_int(&fused, 1), 2);
+}
+
+#[test]
+fn if_skip_false_else_keeps_interpreter_path() {
+    let mut base = boot_no_events(if_fixture(0));
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+    assert_eq!(
+        base.store().read(user_var(&base, 0), &[]).unwrap(),
+        Value::Int(2)
+    );
+
+    let mut fused = boot_no_events(if_fixture(0));
+    fused.set_if_skip(true);
+    fused.set_if_stats(true);
+    let r1 = fused.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(
+        r1.commands_pumped, r0.commands_pumped,
+        "false→ELSE 不是 S1（必须原样走 ELSE/IFEND）"
+    );
+    assert_eq!(fused.if_skip_hits(), 0);
+    assert_eq!(
+        fused.store().read(user_var(&fused, 0), &[]).unwrap(),
+        Value::Int(2)
+    );
+    let s = fused.if_stats_snapshot();
+    assert_eq!((s.total, s.taken, s.false_else, s.false_ifend, s.skip_hits), (1, 0, 1, 0, 0));
+}
+
+#[test]
+fn if_skip_requires_exit_target_to_be_ifend() {
+    let mut base = boot_no_events(if_skip_non_ifend_fixture());
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+    assert_eq!(if_skip_int(&base, 0), 0);
+    assert_eq!(if_skip_int(&base, 1), 2);
+
+    let mut vm = boot_no_events(if_skip_non_ifend_fixture());
+    vm.set_if_skip(true);
+    vm.set_if_stats(true);
+    let r1 = vm.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(
+        r1.commands_pumped, r0.commands_pumped,
+        "出口目标不是 IFEND 时不得融合"
+    );
+    assert_eq!(vm.if_skip_hits(), 0);
+    assert_eq!(if_skip_int(&vm, 0), 0);
+    assert_eq!(if_skip_int(&vm, 1), 2);
+    let s = vm.if_stats_snapshot();
+    assert_eq!((s.total, s.false_other, s.false_ifend, s.skip_hits), (1, 1, 0, 0));
+}
+
+#[test]
+fn if_skip_nested_preserves_if_stack_and_base_a() {
+    let mut base = boot_no_events(if_skip_nested_fixture());
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+    // 外层 IF 仍打开：深度 1、base_a 1；内层 IF 已被真值 false 路径弹掉。
+    assert_eq!(
+        base.block_state(MAIN_TASK_ID),
+        Some((1, 1, 0, None)),
+        "解释器路径：外层 IF 帧保留，base_a=1"
+    );
+
+    let mut fused = boot_no_events(if_skip_nested_fixture());
+    fused.set_if_skip(true);
+    let r1 = fused.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(
+        r1.commands_pumped,
+        r0.commands_pumped - 1,
+        "只融合内层 IF(false)→IFEND"
+    );
+    assert_eq!(fused.if_skip_hits(), 1);
+    assert_eq!(
+        fused.block_state(MAIN_TASK_ID),
+        base.block_state(MAIN_TASK_ID),
+        "融合后 base_a/if_stack/loops 必须与解释器逐项一致"
+    );
+    assert_eq!(if_skip_int(&fused, 0), 0);
+    assert_eq!(if_skip_int(&fused, 1), 1, "内层 IFEND 之后继续到 LET[@b=1]");
+
+    let r0b = base.tick_at(16, &no_input());
+    let r1b = fused.tick_at(16, &no_input());
+    assert!(r0b.errors.is_empty(), "{:?}", r0b.errors);
+    assert!(r1b.errors.is_empty(), "{:?}", r1b.errors);
+    assert_eq!(r1b.commands_pumped, r0b.commands_pumped, "第二帧两路径一致");
+    assert_eq!(if_skip_int(&base, 2), 2);
+    assert_eq!(if_skip_int(&fused, 2), 2, "外层 IFEND 后继续到 LET[@c=2]");
+    assert_eq!(if_skip_int(&fused, 0), if_skip_int(&base, 0));
+    assert_eq!(if_skip_int(&fused, 1), if_skip_int(&base, 1));
+}
+
+#[test]
+fn if_skip_preserves_loop_lc_at_48() {
+    let mut base = boot_no_events(if_skip_loop_lc_fixture());
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+    assert_eq!(if_skip_int(&base, 0), 6, "sum=1+2+3");
+    assert_eq!(if_skip_int(&base, 1), 3, "_LC 最后一轮=3");
+
+    let mut fused = boot_no_events(if_skip_loop_lc_fixture());
+    fused.set_if_skip(true);
+    let r1 = fused.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(fused.if_skip_hits(), 3, "3 轮循环各融合一次");
+    assert_eq!(
+        r1.commands_pumped,
+        r0.commands_pumped - 3,
+        "3 次融合各少 1 条 IFEND"
+    );
+    assert_eq!(if_skip_int(&fused, 0), 6, "sum 同解释器");
+    assert_eq!(if_skip_int(&fused, 1), 3, "@48/_LC 同解释器");
+}
+
+#[test]
+fn if_skip_disabled_for_record_events() {
+    let mut base = boot_no_events(if_skip_simple_fixture(0));
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+
+    let src = if_skip_simple_fixture(0).build();
+    let mut vm = Vm::boot(
+        Box::new(src),
+        BootConfig {
+            record_events: true,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot");
+    vm.set_if_skip(true);
+    assert!(!vm.if_skip_effective(), "record_events=true 时 S1 必须禁用");
+    let r1 = vm.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(r1.commands_pumped, r0.commands_pumped, "事件流下命令数不变");
+    assert_eq!(vm.if_skip_hits(), 0);
+    assert!(
+        vm.events()
+            .iter()
+            .any(|e| matches!(e, yu_rt::VmEvent::Command { name, .. } if name == "IFEND")),
+        "record_events=true 时 IFEND Command 事件仍必须发出"
+    );
+    assert!(
+        vm.events()
+            .iter()
+            .any(|e| matches!(e, yu_rt::VmEvent::Jump { kind, .. } if *kind == yu_rt::event::JumpKind::IfFalse)),
+        "IF(false) 的 Jump 事件必须保留"
+    );
+}
+
+#[test]
+fn if_skip_disabled_under_command_profiling() {
+    let mut base = boot_no_events(if_skip_simple_fixture(0));
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+
+    let mut vm = boot_no_events(if_skip_simple_fixture(0));
+    vm.set_command_profile(true);
+    vm.set_if_skip(true);
+    assert!(!vm.if_skip_effective(), "prof_commands=true 时 S1 必须禁用");
+    let r1 = vm.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(r1.commands_pumped, r0.commands_pumped);
+    assert_eq!(vm.if_skip_hits(), 0);
+}
+
+#[test]
+fn if_skip_disabled_with_pump_cap() {
+    let mut base = boot_no_events(if_skip_simple_fixture(0));
+    let r0 = base.tick_at(0, &no_input());
+    assert!(r0.errors.is_empty(), "{:?}", r0.errors);
+
+    let mut vm = boot_no_events(if_skip_simple_fixture(0));
+    vm.set_pump_cap(Some(16));
+    vm.set_if_skip(true);
+    assert!(!vm.if_skip_effective(), "pump_cap 激活时 S1 必须禁用");
+    let r1 = vm.tick_at(0, &no_input());
+    assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+    assert_eq!(r1.commands_pumped, r0.commands_pumped);
+    assert_eq!(vm.if_skip_hits(), 0);
+}
+
+#[test]
+fn if_stats_counts_directions_and_candidates() {
+    // false, no ELSE, exit=IFEND → false_ifend 候选
+    let mut vm = boot_no_events(if_skip_simple_fixture(0));
+    vm.set_if_stats(true);
+    let r = vm.tick_at(0, &no_input());
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    let s = vm.if_stats_snapshot();
+    assert_eq!(
+        (s.total, s.taken, s.taken_with_else, s.taken_no_else, s.false_else, s.false_ifend, s.false_other, s.false_error, s.skip_hits),
+        (1, 0, 0, 0, 0, 1, 0, 0, 0),
+        "false + 无 ELSE + 目标 IFEND"
+    );
+
+    // true, no ELSE → taken_no_else
+    let mut vm = boot_no_events(if_skip_simple_fixture(1));
+    vm.set_if_stats(true);
+    let _ = vm.tick_at(0, &no_input());
+    let s = vm.if_stats_snapshot();
+    assert_eq!(
+        (s.total, s.taken, s.taken_with_else, s.taken_no_else, s.false_else, s.false_ifend, s.skip_hits),
+        (1, 1, 0, 1, 0, 0, 0),
+        "true + 无 ELSE"
+    );
+
+    // true, 带 ELSE → taken_with_else
+    let mut vm = boot_no_events(if_fixture(1));
+    vm.set_if_stats(true);
+    let _ = vm.tick_at(0, &no_input());
+    let s = vm.if_stats_snapshot();
+    assert_eq!(
+        (s.total, s.taken, s.taken_with_else, s.taken_no_else, s.false_else, s.false_ifend, s.false_other),
+        (1, 1, 1, 0, 0, 0, 0),
+        "true + 带 ELSE 目标"
+    );
+
+    // stats reset：清零累计与当前窗口
+    vm.if_stats_reset();
+    assert_eq!(vm.if_stats_snapshot(), yu_rt::vm::IfStats::default());
+}
+
+
+// ---------------------------------------------------------------- synthetic S1 microbench
+
+/// N 轮 `LOOP { IF(false) exit=IFEND; IFEND }`。
+/// baseline cmds = 3N+3（LOOP + 2N + N LOOPEND + LET + END）
+/// skip     cmds = 2N+3（每轮少 1 条 IFEND）。
+fn if_skip_micro_fixture(iterations: i32) -> ProjectBuilder {
+    let mut b = ProjectBuilder::new();
+    let v = with_int_var(&mut b, 0, 0);
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        // 0: LOOP[SET=N] -> 3
+        GroupSpec::new(OP_LOOP).window(0, ex::i32_(iterations)).jump(3),
+        // 1: IF[0] else=0 exit=2
+        GroupSpec::new(OP_IF)
+            .window(0, ex::i8_(0))
+            .jump(0)
+            .jump(2),
+        // 2: IFEND
+        GroupSpec::new(OP_IFEND),
+        // 3: LOOPEND
+        GroupSpec::new(OP_LOOPEND),
+        // 4: LET[@v=1]
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, v.id))
+            .window(0, ex::i8_(1)),
+        // 5: END
+        GroupSpec::new(OP_END),
+    ]];
+    b
+}
+
+#[test]
+#[ignore = "diagnostic microbench; run manually with --ignored --nocapture if_skip_microbench"]
+fn if_skip_microbench() {
+    const N: i32 = 500_000;
+    let mut pairs: Vec<(f64, f64)> = Vec::new();
+    for round in 0..3 {
+        let mut measured = [0.0f64; 2];
+        for (slot, (label, skip)) in [("A", false), ("B", true)].into_iter().enumerate() {
+            let mut vm = boot_no_events(if_skip_micro_fixture(N));
+            vm.set_if_skip(skip);
+            let started = std::time::Instant::now();
+            let r = vm.tick_at(0, &no_input());
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            assert!(r.errors.is_empty(), "{label} round {round}: {:?}", r.errors);
+            assert_eq!(if_skip_int(&vm, 0), 1);
+            let want = if skip { 2 * N as u64 + 3 } else { 3 * N as u64 + 3 };
+            assert_eq!(r.commands_pumped, want, "{label} round {round}");
+            assert_eq!(vm.if_skip_hits(), if skip { N as u64 } else { 0 });
+            measured[slot] = ms;
+            println!(
+                "[ifskip-micro] round={round} {label} ms={ms:.3} cmds={} skip_hits={}",
+                r.commands_pumped,
+                vm.if_skip_hits()
+            );
+        }
+        pairs.push((measured[0], measured[1]));
+    }
+    for (i, (a, b)) in pairs.iter().enumerate() {
+        println!(
+            "[ifskip-micro] round={i} A={a:.3}ms B={b:.3}ms delta={:.3}ms pct={:.2}% per_fusion_ns={:.1}",
+            a - b,
+            100.0 * (a - b) / a,
+            (a - b) * 1e6 / N as f64
+        );
+    }
+}

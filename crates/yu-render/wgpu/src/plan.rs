@@ -883,7 +883,10 @@ pub(crate) fn plan(
         // 还在用的纹理不能回池;池里只收本帧临时产物。
         let _ = id;
     }
-    for (_, tex) in std::mem::take(&mut keepalive) {
+    // 旧池为相同尺寸的画布保留分配顺序，不能用换发后的内容 id 决定归还顺序。
+    let mut retired: Vec<_> = keepalive.into_values().collect();
+    retired.sort_unstable_by_key(|tex| surfaces.release_order(tex.id));
+    for tex in retired {
         if !live_ids.contains(&tex.id) {
             surfaces.release(tex);
         }
@@ -2119,7 +2122,7 @@ fn apply_image_pixels(
                 return Ok(());
             }
         }
-        let out = surfaces.acquire(ctx, width, height, "merge surface")?;
+        let out = surfaces.acquire_pass(ctx, width, height, "merge surface", writes.keepalive)?;
         // MERGE 只用上层不透明度；MERGE2 另用下层（0x43b33c / 0x43b8ec）。
         let dst_la = u32::try_from(image.target_alpha.clamp(0, 256)).unwrap_or(256);
         // `MERGE` 用已验证逐位一致的专用 shader(`merge.wgsl`);`MERGE2`/
@@ -2226,7 +2229,7 @@ fn apply_image_pixels(
             .as_ref()
             .map(|base| (base.width, base.height))
             .unwrap_or((current.width, current.height));
-        let out = surfaces.acquire(ctx, width, height, "paint surface")?;
+        let out = surfaces.acquire_pass(ctx, width, height, "paint surface", writes.keepalive)?;
         writes.remember(&out);
         if !replaces {
             let base = base.as_ref().expect("非整层替换必须有基面");
@@ -2338,7 +2341,10 @@ fn apply_image_pixels(
         .as_ref()
         .is_some_and(|t| t != &image.source)
         && image.action.is_in_place_filter();
-    let current = if filter_from_source {
+    // source_with_texts 已合成命令时刻的字形。重新查 contents 会丢失这份遮罩。
+    let current = if !image.texts.is_empty() && matches!(&image.action, ImageAction::Other("blur5")) {
+        source.clone()
+    } else if filter_from_source {
         match contents.get(&image.source).cloned() {
             Some(content) => content,
             None => resolve_target_base(
@@ -2462,17 +2468,25 @@ fn apply_image_pixels(
             .and_then(|v| v.as_int())
             .unwrap_or(0)
             .max(1) as i32;
+        // `BLUR5` is always an alpha-only mask (RGB zeroed). `BLUR6` uses
+        // that branch only when the source layer is alpha-aware. This is
+        // what E-RIS FONTDRAW_BLUR feeds before MERGE into MESW.A; the old
+        // RGB-only blur kept alpha hard and erased the native soft shadow.
+        let alpha_only = matches!(&image.action, ImageAction::Other("blur5"))
+            || (matches!(&image.action, ImageAction::Other("blur6"))
+                && image.alpha_aware);
+        let (mode_x, mode_y) = if alpha_only { (21, 22) } else { (10, 11) };
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
-        let mid = surfaces.acquire(ctx, width, height, "blur horizontal")?;
-        let out = surfaces.acquire(ctx, width, height, "blur vertical")?;
+        let mid = surfaces.acquire_pass(ctx, width, height, "blur horizontal", writes.keepalive)?;
+        let out = surfaces.acquire_pass(ctx, width, height, "blur vertical", writes.keepalive)?;
         let bind_x = pipelines
-            .create_transform_bind_group(ctx, &base.tex.view, [10, radius, 0, 0], [0.0; 4])
+            .create_transform_bind_group(ctx, &base.tex.view, [mode_x, radius, 0, 0], [0.0; 4])
             .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
         writes.fullscreen(&mid, bind_x, AuxPipeline::Transform);
         let bind_y = pipelines
-            .create_transform_bind_group(ctx, &mid.view, [11, radius, 0, 0], [0.0; 4])
+            .create_transform_bind_group(ctx, &mid.view, [mode_y, radius, 0, 0], [0.0; 4])
             .map_err(|diag| format!("{}: {}", diag.code, diag.detail))?;
         writes.fullscreen(&out, bind_y, AuxPipeline::Transform);
         surfaces.stats_mut().surface_passes += 2;
@@ -2604,7 +2618,13 @@ fn apply_image_pixels(
                 // 非资产源没有 CPU 像素:旧路径每次整图读回。像素内容不可变
                 // ⇒ 按 `(纹理 id, 内容 hash, mask)` 缓存边界,首次之后零读回。
                 let key = (base.tex.id, base.hash, set);
-                if let Some(hit) = surfaces.content_trim_bounds(key) {
+                if surfaces.recycled_this_frame(base.tex.id) {
+                    // 与全透明纹理的 trim_bounds 一致，不能缓存提交之前的结果。
+                    if set & 0xf != 0 {
+                        return Ok(());
+                    }
+                    (0, 0, i64::from(width) - 1, i64::from(height) - 1)
+                } else if let Some(hit) = surfaces.content_trim_bounds(key) {
                     let Some(b) = hit else {
                         return Ok(());
                     };
@@ -2856,7 +2876,7 @@ fn apply_copy(
             } else {
                 // 冻结文本:命令时刻已画的字形进快照(DIV-GFX-058)。
                 let raw = surfaces.raw_content(id).unwrap_or_else(|| content.clone());
-                let (cpu, _info) = content_cpu(ctx, layers, textures, contents, id, &raw)?;
+                let (cpu, _info) = content_cpu(ctx, surfaces, layers, textures, contents, id, &raw)?;
                 let refs: Vec<&yu_gfx::TextDraw> = copy.texts.iter().collect();
                 let images = text_images_for_draws(textures, &refs);
                 let (composed, stats) = text.compose_layer_assets(&cpu, &copy.texts, None, &images);
@@ -3642,6 +3662,7 @@ struct CpuBaseInfo {
 /// 文本合成的 CPU 基面像素(纯基图且可 CPU 解析时零读回)。
 fn content_cpu(
     ctx: &GpuContext,
+    surfaces: &LayerSurfaces,
     layers: &HashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     contents: &Contents,
@@ -3675,7 +3696,7 @@ fn content_cpu(
             Some(TextureRef::SolidBlack1x1) => Texture::solid_black_1x1(),
             _ => {
                 let t = std::time::Instant::now();
-                let texture = read_back(ctx, content)?;
+                let texture = read_back(ctx, surfaces, content)?;
                 info.readback_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
                 info.readbacks = 1;
                 texture
@@ -3683,7 +3704,7 @@ fn content_cpu(
         }
     } else {
         let t = std::time::Instant::now();
-        let texture = read_back(ctx, content)?;
+        let texture = read_back(ctx, surfaces, content)?;
         info.readback_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
         info.readbacks = 1;
         texture
@@ -3704,7 +3725,19 @@ fn content_cpu(
     Ok((texture, info))
 }
 
-fn read_back(ctx: &GpuContext, content: &Content) -> Result<Texture, String> {
+fn read_back(
+    ctx: &GpuContext,
+    surfaces: &LayerSurfaces,
+    content: &Content,
+) -> Result<Texture, String> {
+    // 编码发生在规划结束后。复用目标的提交前语义与新建的零初始化纹理相同。
+    if surfaces.recycled_this_frame(content.tex.id) {
+        return Ok(Texture {
+            width: content.tex.width,
+            height: content.tex.height,
+            rgba: vec![0; content.tex.bytes()],
+        });
+    }
     // 外部画面只有宿主 view,`TexRef.texture` 是 1×1 占位句柄;绝不能把
     // 占位像素当成 E-mote 画布读回。
     if content.tex.id >= crate::EXTERNAL_TEXTURE_BASE {
@@ -3805,7 +3838,7 @@ fn source_with_texts(
         None,
         &images,
         || {
-            source_text_cpu_base(ctx, layers, textures, contents, id, fallback, &source)
+            source_text_cpu_base(ctx, surfaces, layers, textures, contents, id, fallback, &source)
                 .map(|(texture, _)| Rc::new(texture))
         },
     );
@@ -3884,6 +3917,7 @@ fn source_with_texts(
 #[allow(clippy::too_many_arguments)]
 fn source_text_cpu_base(
     ctx: &GpuContext,
+    surfaces: &LayerSurfaces,
     layers: &HashMap<&LayerId, &Layer>,
     textures: &mut TextureStore,
     contents: &Contents,
@@ -3909,7 +3943,7 @@ fn source_text_cpu_base(
             }
         }
     }
-    content_cpu(ctx, layers, textures, contents, id, source)
+    content_cpu(ctx, surfaces, layers, textures, contents, id, source)
 }
 
 /// 文本阶段:把 `CGACT[TEXT]`/`TextRun` 合成进图层常驻表面(W4)。
@@ -4199,7 +4233,7 @@ fn apply_text(
             text.store_base(&id, base_key, Rc::clone(&asset));
             Ok(asset)
         } else {
-            match content_cpu(ctx, layers, textures, contents, &id, &raw) {
+            match content_cpu(ctx, surfaces, layers, textures, contents, &id, &raw) {
                 Ok((texture, info)) => {
                     if info.readbacks > 0 {
                         log::debug!(
@@ -4386,6 +4420,9 @@ fn apply_text(
 fn image_signature(image: &ImageOp, source: u64, source2: u64, source3: u64) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     fnv_bytes(&mut hash, image.action.name().as_bytes());
+    if !image.texts.is_empty() {
+        fnv_mix(&mut hash, image.texts_signature);
+    }
     for value in [image.x, image.y, image.x2, image.y2, image.sx, image.sy] {
         fnv_mix(&mut hash, value.map_or(u64::MAX, f64::to_bits));
     }
@@ -4534,4 +4571,55 @@ fn base_token_of(
         Some(TextureRef::None) | None => fnv_mix(&mut hash, 5),
     }
     hash
+}
+
+#[cfg(test)]
+mod pool_readback_tests {
+    use super::*;
+
+    #[test]
+    fn recycled_surface_is_zero_until_submit_without_erasing_old_pixels() {
+        let ctx = GpuContext::new(&crate::device::DeviceOptions::default()).expect("wgpu adapter");
+        let mut surfaces = LayerSurfaces::new();
+        surfaces.begin_frame(1);
+        let old = surfaces.acquire(&ctx, 4, 4, "paint surface").unwrap();
+        let id = old.id;
+        let pixels = [0xff; 64];
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &old.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue.submit([]);
+        drop(old);
+        surfaces.begin_frame(2);
+        let mut keepalive = BTreeMap::new();
+        let new = surfaces
+            .acquire_pass(&ctx, 4, 4, "merge surface", &mut keepalive)
+            .unwrap();
+        assert!(keepalive.is_empty());
+        assert_ne!(id, new.id);
+        assert_eq!(surfaces.stats().created, 0);
+        let content = Content::identity(new, 0);
+        let cpu = read_back(&ctx, &surfaces, &content).unwrap();
+        assert_eq!(cpu.rgba, [0; 64]);
+        // 模拟提交后读回，无额外写入，物理像素仍应全白。
+        surfaces.begin_frame(3);
+        let gpu = read_back(&ctx, &surfaces, &content).unwrap();
+        assert_eq!(gpu.rgba, pixels);
+    }
 }

@@ -566,6 +566,171 @@ pub fn run(engine: Engine, opts: HostOptions) -> Result<(), String> {
     }
 }
 
+/// 延迟引擎初始化回调:在 `winit` 窗口与 `wgpu::Surface` 建好后接收兼容的 `GpuContext`。
+pub type LazyEngineInit = Box<
+    dyn FnOnce(
+        Option<yu_backend_wgpu::GpuContext>,
+    ) -> Result<(Engine, String, Option<IconImage>), String>,
+>;
+
+struct LazyApp {
+    device_options: Option<yu_backend_wgpu::DeviceOptions>,
+    init: Option<LazyEngineInit>,
+    opts: Option<HostOptions>,
+    app: Option<App>,
+    fatal: Option<String>,
+}
+
+impl ApplicationHandler for LazyApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.is_some() || self.fatal.is_some() {
+            return;
+        }
+        let Some(mut opts) = self.opts.take() else {
+            return;
+        };
+        let Some(init) = self.init.take() else {
+            return;
+        };
+        let physical = PhysicalSize::new(
+            opts.width.unwrap_or(1280),
+            opts.height.unwrap_or(720),
+        );
+        let mut attrs = Window::default_attributes()
+            .with_title(opts.title.clone())
+            .with_inner_size(physical)
+            .with_min_inner_size(LogicalSize::new(320.0, 240.0));
+        if opts.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                let msg = format!("创建窗口失败: {error}");
+                host_fatal!("yu-desktop: {msg}");
+                self.fatal = Some(msg);
+                event_loop.exit();
+                return;
+            }
+        };
+        let (gpu_ctx, surface) = match self.device_options.take() {
+            Some(dev_opts) => {
+                match yu_backend_wgpu::GpuContext::new_with_surface(window.clone(), &dev_opts) {
+                    Ok((ctx, surface)) => (Some(ctx), Some(surface)),
+                    Err(diag) => {
+                        let msg = format!("wgpu 初始化失败: {diag}");
+                        host_fatal!("yu-desktop: {msg}");
+                        self.fatal = Some(msg);
+                        event_loop.exit();
+                        return;
+                    }
+                }
+            }
+            None => (None, None),
+        };
+        let (engine, title, icon) = match init(gpu_ctx) {
+            Ok(triple) => triple,
+            Err(error) => {
+                host_fatal!("yu-desktop: {error}");
+                self.fatal = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
+        opts.title = title;
+        opts.icon = icon;
+        window.set_title(&opts.title);
+        if let Some(ic) = opts.icon.as_ref().and_then(window_icon) {
+            window.set_window_icon(Some(ic));
+        }
+        if !opts.fullscreen && opts.width.is_none() && opts.height.is_none() {
+            let vp = engine.viewport();
+            let _ = window.request_inner_size(PhysicalSize::new(vp.width, vp.height));
+        }
+        let mut app = match App::new(engine, opts) {
+            Ok(app) => app,
+            Err(error) => {
+                host_fatal!("yu-desktop: {error}");
+                self.fatal = Some(error);
+                event_loop.exit();
+                return;
+            }
+        };
+        app.attach_window(event_loop, window, surface);
+        if let Some(error) = app.fatal.clone() {
+            self.fatal = Some(error);
+            return;
+        }
+        self.app = Some(app);
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let Some(app) = self.app.as_mut() {
+            app.window_event(event_loop, window_id, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(app) = self.app.as_mut() {
+            app.about_to_wait(event_loop);
+        }
+    }
+
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(app) = self.app.as_mut() {
+            app.exiting(event_loop);
+        }
+    }
+}
+
+/// 先建窗口与 surface，再初始化兼容的 GPU 上下文与 `Engine`(Wayland Vulkan 必须)。
+pub fn run_lazy(
+    device_options: Option<yu_backend_wgpu::DeviceOptions>,
+    init: LazyEngineInit,
+    opts: HostOptions,
+) -> Result<(), String> {
+    if let Some(console) = &opts.console {
+        install_host_console(console.clone());
+    }
+    panic_guard::install();
+    let timer = timer_resolution::raise();
+    host_line!(
+        "yu-desktop: timer resolution 1ms {}",
+        if timer_resolution::active(&timer) {
+            "enabled"
+        } else {
+            "unavailable (system default)"
+        }
+    );
+    let mut lazy = LazyApp {
+        device_options,
+        init: Some(init),
+        opts: Some(opts),
+        app: None,
+        fatal: None,
+    };
+    let event_loop = EventLoop::new().map_err(|e| format!("创建事件循环失败: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now()));
+    event_loop
+        .run_app(&mut lazy)
+        .map_err(|e| format!("事件循环失败: {e}"))?;
+    if let Some(mut app) = lazy.app {
+        app.finish();
+        if let Some(error) = app.fatal {
+            return Err(error);
+        }
+    }
+    match lazy.fatal {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------- presenter
 
 struct Presenter {
@@ -593,14 +758,22 @@ impl Presenter {
         gpu: &yu_backend_wgpu::GpuContext,
     ) -> Result<Self, String> {
         let size = window.inner_size();
-        let width = size.width.max(1);
-        let height = size.height.max(1);
-
         // 复用 engine 的 GPU 上下文:窗口纹理和引擎纹理必须同一个 device。
         let surface = gpu
             .instance
             .create_surface(window)
             .map_err(|e| format!("创建窗口 surface 失败: {e}"))?;
+        Self::from_surface(surface, size, pixel, gpu)
+    }
+
+    fn from_surface(
+        surface: wgpu::Surface<'static>,
+        size: PhysicalSize<u32>,
+        pixel: bool,
+        gpu: &yu_backend_wgpu::GpuContext,
+    ) -> Result<Self, String> {
+        let width = size.width.max(1);
+        let height = size.height.max(1);
         let caps = surface.get_capabilities(&gpu.adapter);
         if caps.formats.is_empty() {
             return Err(format!(
@@ -628,13 +801,32 @@ impl Presenter {
                 "yu-desktop: 警告: surface 只有 sRGB 格式({format:?}),颜色会经过一次 sRGB 编码"
             );
         }
+        let present_mode = match std::env::var("YURIS_PRESENT_MODE")
+            .ok()
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("mailbox") if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) => {
+                wgpu::PresentMode::Mailbox
+            }
+            Some("immediate") if caps.present_modes.contains(&wgpu::PresentMode::Immediate) => {
+                wgpu::PresentMode::Immediate
+            }
+            Some("fifo") => wgpu::PresentMode::Fifo,
+            _ => wgpu::PresentMode::AutoVsync,
+        };
+        host_line!(
+            "yu-desktop: surface modes={:?} chosen={present_mode:?} format={format:?}",
+            caps.present_modes
+        );
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
@@ -996,6 +1188,8 @@ struct App {
     script_frames: Option<u32>,
     /// 上一宿主帧开始时刻(start-to-start 间隔的锚点)。
     last_frame_start: Instant,
+    /// fast4 redraw: 宿主事件/输入/脚本要求下一帧强制 Full(默认 false)。
+    redraw_force_full: bool,
     /// 逐帧节奏样本(退出时汇总/写 CSV;`--frame-stats`)。
     frame_rows: Vec<FrameRow>,
     /// 已发生但尚未被 tick 消费的真实输入事件(时间戳、类别、事件时逻辑帧)。
@@ -1160,6 +1354,7 @@ impl App {
             show_attention: true,
             script_frames,
             last_frame_start: Instant::now(),
+            redraw_force_full: false,
             frame_rows: Vec::new(),
             pending_inputs: Vec::new(),
             input_latencies: Vec::new(),
@@ -1334,6 +1529,10 @@ impl App {
             Some(runner) => runner.due(engine_frame),
             None => return,
         };
+        if !due.is_empty() {
+            // fast4 redraw: 脚本输入(点击/滚轮/按键)当帧强制 Full。
+            self.redraw_force_full = true;
+        }
         for item in due {
             match item.action {
                 ScriptAction::Press { button, x, y } => {
@@ -1648,6 +1847,36 @@ impl App {
         } else if let Some(state) = self.egui_state.as_mut() {
             // 只排空、不构造帧(见上)。
             let _ = state.take_egui_input(&window);
+        }
+
+        // ---- fast4 redraw: Reuse 时跳过宿主 acquire / present pass / submit / present ----
+        // 条件: mode=host/reuse、引擎判定上一帧 SCREEN 与前一帧等价、宿主无
+        // 事件/输入待处理、无 egui/调试/对话框;引擎仍已照常 tick(逻辑/计时器/
+        // 输入/音频不变)。跳过的帧不调用 note_frame_presented() (FPS 不虚增)。
+        let redraw_mode = self.engine.redraw_mode();
+        let host_skip_present = redraw_mode >= 2
+            && self.engine.redraw_reuse()
+            && !self.redraw_force_full
+            && self.presenter.is_some()
+            && self.engine.screen_handle().is_some()
+            && !wants_egui;
+        if host_skip_present {
+            log::warn!(
+                target: "yu-desktop",
+                "[redrawhost] frame={} reuse=1 skip_present=1 mode={}",
+                self.frames,
+                redraw_mode
+            );
+            return;
+        }
+        if redraw_mode != 0 {
+            log::warn!(
+                target: "yu-desktop",
+                "[redrawhost] frame={} reuse={} skip_present=0 mode={}",
+                self.frames,
+                u8::from(self.engine.redraw_reuse()),
+                redraw_mode
+            );
         }
 
         // 游戏帧进 swapchain:流式模式直采引擎屏幕纹理(同一 device,
@@ -2594,6 +2823,9 @@ impl App {
         // 不是错误;默认门面级别 warn 时也不该被它刷屏。排序同理——旧
         // 实现按 last_frame 取前 12,高频 Verbose 会把真正的
         // Unimplemented/Recoverable 挤出摘要(2026-11-25 v555 实测)。
+        if let Some(summary) = self.engine.native_summary() {
+            host_line!("[native] summary: {summary}");
+        }
         let snapshot = self.diagnostics.snapshot();
         let has_actionable = snapshot.diag_rows.iter().any(|row| {
             matches!(
@@ -2694,50 +2926,29 @@ impl App {
         self.next_frame += frame;
         let now = Instant::now();
         if self.next_frame <= now {
-            let behind = now.duration_since(self.next_frame);
-            let missed = (behind.as_nanos() / frame.as_nanos().max(1)) as u32 + 1;
-            self.next_frame += frame.saturating_mul(missed);
+            // 已落后于帧预算时立即推进下一帧,避免跳到下一个 1/fps 整数网格点白睡 20+ms(否则 41ms 帧会被锁死在 66.7ms = 15.00 FPS)。
+            self.next_frame = now;
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.wait_target()));
     }
-}
 
-impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
+    fn attach_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window: Arc<Window>,
+        prebuilt_surface: Option<wgpu::Surface<'static>>,
+    ) {
         let (vw, vh) = self.viewport;
-        // 窗口客户区 = **物理像素**的 yscfg 分辨率,不是逻辑像素。
-        //
-        // 官方 v555 exe 的 manifest 是 `<dpiAware>True/PM</dpiAware>`,
-        // `FUN_00457788` 把 `in_ECX[3]/[4]`(= yscfg 宽高)直接交给
-        // `CreateWindowExA`;DPI-aware 进程里这就是物理像素。
-        // 旧实现用 `LogicalSize`:150% 缩放时 winit 再乘 1.5,1920×1080 的
-        // 工程变成 2880×1620 的窗口,和官方对不上(2026-11-25 取证)。
-        let physical = PhysicalSize::new(
-            self.opts.width.unwrap_or(vw),
-            self.opts.height.unwrap_or(vh),
-        );
-        let mut attrs = Window::default_attributes()
-            .with_title(self.opts.title.clone())
-            .with_inner_size(physical)
-            .with_min_inner_size(LogicalSize::new(320.0, 240.0));
-        if let Some(icon) = self.opts.icon.as_ref().and_then(window_icon) {
-            attrs = attrs.with_window_icon(Some(icon));
-        }
-        if self.opts.fullscreen {
-            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
-        }
-        let window = match event_loop.create_window(attrs) {
-            Ok(window) => Arc::new(window),
-            Err(error) => {
-                self.fail(event_loop, format!("创建窗口失败: {error}"));
-                return;
-            }
-        };
         let presenter = match self.engine.wgpu_renderer() {
-            Some(renderer) => Presenter::new(window.clone(), self.opts.pixel, renderer.gpu()),
+            Some(renderer) => match prebuilt_surface {
+                Some(surface) => Presenter::from_surface(
+                    surface,
+                    window.inner_size(),
+                    self.opts.pixel,
+                    renderer.gpu(),
+                ),
+                None => Presenter::new(window.clone(), self.opts.pixel, renderer.gpu()),
+            },
             None => {
                 Err("桌面宿主需要 --backend wgpu(当前引擎是 soft);请用 --backend wgpu".to_string())
             }
@@ -2788,6 +2999,45 @@ impl ApplicationHandler for App {
         self.engine.reset_realtime_clock();
         window.request_redraw();
     }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (vw, vh) = self.viewport;
+        // 窗口客户区 = **物理像素**的 yscfg 分辨率,不是逻辑像素。
+        //
+        // 官方 v555 exe 的 manifest 是 `<dpiAware>True/PM</dpiAware>`,
+        // `FUN_00457788` 把 `in_ECX[3]/[4]`(= yscfg 宽高)直接交给
+        // `CreateWindowExA`;DPI-aware 进程里这就是物理像素。
+        // 旧实现用 `LogicalSize`:150% 缩放时 winit 再乘 1.5,1920×1080 的
+        // 工程变成 2880×1620 的窗口,和官方对不上(2026-11-25 取证)。
+        let physical = PhysicalSize::new(
+            self.opts.width.unwrap_or(vw),
+            self.opts.height.unwrap_or(vh),
+        );
+        let mut attrs = Window::default_attributes()
+            .with_title(self.opts.title.clone())
+            .with_inner_size(physical)
+            .with_min_inner_size(LogicalSize::new(320.0, 240.0));
+        if let Some(icon) = self.opts.icon.as_ref().and_then(window_icon) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        if self.opts.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+        let window = match event_loop.create_window(attrs) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.fail(event_loop, format!("创建窗口失败: {error}"));
+                return;
+            }
+        };
+        self.attach_window(event_loop, window, None);
+    }
+
 
     fn window_event(
         &mut self,
@@ -2801,6 +3051,9 @@ impl ApplicationHandler for App {
         if window.id() != window_id {
             return;
         }
+        // fast4 redraw: 任何窗口事件(输入/暴露/尺寸/焦点/RedrawRequested…)都要求
+        // 下一帧完整呈现;draw() 在 RedrawRequested 直调路径也不会被跳过。
+        self.redraw_force_full = true;
         // egui 只在面板/冻结横幅/DIALOG 模态真正可见时才允许消费游戏输入。
         // 惰性化后 `egui_ctx` 保留“上一帧指针在面板上”的记忆;若仍按它
         // 拦截事件,隐藏面板后游戏会永久收不到鼠标/键盘。
@@ -3034,6 +3287,11 @@ impl ApplicationHandler for App {
         if self.stopping {
             event_loop.exit();
             return;
+        }
+        // fast4 redraw: 把宿主的强制 Full 意图传给引擎(须在 tick/render 之前)。
+        if self.redraw_force_full {
+            self.engine.redraw_force_full();
+            self.redraw_force_full = false;
         }
 
         // ---- 帧步进器:本帧推进 / 定步推进 / 停住 ----
@@ -3626,16 +3884,29 @@ impl ApplicationHandler for App {
         }
         if self.frames <= 8 || self.frames.is_multiple_of(60) {
             let report = self.engine.last_report();
-            // 周期采样是**进度**不是告警:走 Verbose,默认不显示,
-            // `--log-level verbose` 才出现。真正的长帧另有阈值分支
-            // (下方 render_ms > 30 的 host_error!),那条保持 WARN 可见。
-            host_verbose!(
-                "frame {}: host_tick={tick_host_ms:.1}ms engine_tick={:.1}ms engine_render={:.1}ms draw={draw_ms:.1}ms gpu_targets={}MB",
-                self.frames,
-                report.tick_ms,
-                report.render_ms,
-                self.engine.target_bytes().unwrap_or(0) / (1024 * 1024)
-            );
+            let fps_now = self.fps_now();
+            if std::env::var_os("YURIS_DESKTOP_FPS_LOG").is_some() {
+                host_error!(
+                    "[fps] frame {}: fps={fps_now:.2} ops={} direct={} host_tick={tick_host_ms:.1}ms engine_tick={:.1}ms engine_render={:.1}ms draw={draw_ms:.1}ms gpu_targets={}MB",
+                    self.frames,
+                    report.ops,
+                    self.presenter.as_ref().is_some_and(|p| p.direct.is_some()),
+                    report.tick_ms,
+                    report.render_ms,
+                    self.engine.target_bytes().unwrap_or(0) / (1024 * 1024)
+                );
+            } else {
+                // 周期采样是**进度**不是告警:走 Verbose,默认不显示,
+                // `--log-level verbose` 才出现。真正的长帧另有阈值分支
+                // (下方 render_ms > 30 的 host_error!),那条保持 WARN 可见。
+                host_verbose!(
+                    "frame {}: fps={fps_now:.2} host_tick={tick_host_ms:.1}ms engine_tick={:.1}ms engine_render={:.1}ms draw={draw_ms:.1}ms gpu_targets={}MB",
+                    self.frames,
+                    report.tick_ms,
+                    report.render_ms,
+                    self.engine.target_bytes().unwrap_or(0) / (1024 * 1024)
+                );
+            }
         }
         // 渲染侧长帧取证(文本页签曾出现 175ms render):把后端报告里
         // 的文本/跳过项打出来,区分“文本栅格化”与“VM 慢”。

@@ -281,8 +281,22 @@ impl ReadbackCache {
         texture: &wgpu::Texture,
         width: u32,
         height: u32,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
     ) -> Result<Surface, Diag> {
+        self.stage_now(ctx, texture, width, height, encoder)?;
+        self.take_mapped()?.ok_or_else(|| {
+            Diag::fatal(code::READBACK, Boundary::Platform).with_detail("精确读回缺缓冲布局")
+        })
+    }
+
+    fn stage_now(
+        &mut self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> Result<(), Diag> {
         if width == 0 || height == 0 {
             return Err(Diag::fatal(code::READBACK, Boundary::Platform)
                 .with_detail(format!("读回尺寸为 {width}x{height}")));
@@ -296,9 +310,7 @@ impl ReadbackCache {
         Self::record_copy(&mut encoder, texture, buffer, width, height, padded_row)?;
         self.layout = Some((width, height, padded_row));
         ctx.queue.submit(Some(encoder.finish()));
-        self.collect_blocking(ctx)?.ok_or_else(|| {
-            Diag::fatal(code::READBACK, Boundary::Platform).with_detail("精确读回缺缓冲布局")
-        })
+        self.wait_map(ctx)
     }
 
     fn fallback(&self, width: u32, height: u32) -> Surface {
@@ -350,11 +362,18 @@ impl ReadbackCache {
                     .with_detail(format!("读回缓冲范围无效: {err}"))
             })?;
             let unpadded_row = u64::from(width) * 4;
-            let mut rgba = Vec::with_capacity((unpadded_row * u64::from(height)) as usize);
-            for row in 0..height as usize {
-                let start = row * padded_row as usize;
-                let end = start + unpadded_row as usize;
-                rgba.extend_from_slice(&mapped[start..end]);
+            let len = (unpadded_row * u64::from(height)) as usize;
+            let mut rgba = Vec::with_capacity(len);
+            if padded_row == unpadded_row {
+                // 1152/1280/1024 等常见宽度本来已 256 对齐：mapped 就是
+                // 紧凑 RGBA，整块拷一次，替代逐行 720 次 extend。
+                rgba.extend_from_slice(&mapped[..len]);
+            } else {
+                for row in 0..height as usize {
+                    let start = row * padded_row as usize;
+                    let end = start + unpadded_row as usize;
+                    rgba.extend_from_slice(&mapped[start..end]);
+                }
             }
             drop(mapped);
             Surface {
@@ -372,6 +391,11 @@ impl ReadbackCache {
         if self.buffer.is_none() || self.layout.is_none() {
             return Ok(None);
         }
+        self.wait_map(ctx)?;
+        self.take_mapped()
+    }
+
+    fn wait_map(&mut self, ctx: &GpuContext) -> Result<(), Diag> {
         // 没有挂过映射(精确路径)⇒ 现在挂,再等。
         if self.receiver.is_none() {
             if let Some(buffer) = self.buffer.as_ref() {
@@ -396,7 +420,7 @@ impl ReadbackCache {
                 })?;
             self.receiver = None;
         }
-        self.take_mapped()
+        Ok(())
     }
 
     fn poll_wait(&self, ctx: &GpuContext) -> Result<(), Diag> {
@@ -681,5 +705,142 @@ mod tests {
         // 200×200,内容 60×60 居中偏右下:四个方向都要跨过 64px 带。
         let rgba = opaque_rect(200, 200, (70, 80, 129, 139));
         assert_eq!(trim_of(200, 200, &rgba, 15), Some((70, 80, 129, 139)));
+    }
+}
+
+/// A dedicated staging buffer for hosts that consume CPU frames. The GPU
+/// submission and mapping stay on the render thread. Only the mapped bytes
+/// and their associated layout move to the worker.
+#[derive(Default)]
+pub struct ScreenTransfer {
+    cache: ReadbackCache,
+}
+
+pub struct MappedScreen {
+    transfer: ScreenTransfer,
+    width: u32,
+    height: u32,
+}
+
+impl ScreenTransfer {
+    pub(crate) fn stage(
+        mut self,
+        ctx: &GpuContext,
+        texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        encoder: wgpu::CommandEncoder,
+    ) -> Result<MappedScreen, Diag> {
+        self.cache.stage_now(ctx, texture, width, height, encoder)?;
+        Ok(MappedScreen {
+            transfer: self,
+            width,
+            height,
+        })
+    }
+}
+
+impl MappedScreen {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Append tightly packed RGBA directly to the host's output packet.
+    /// Return the buffer only after all scoped readers have finished.
+    pub fn append_opaque(self, output: &mut Vec<u8>, lanes: usize) -> Result<ScreenTransfer, Diag> {
+        let cache = &self.transfer.cache;
+        let (Some(buffer), Some((width, height, stride))) = (&cache.buffer, cache.layout) else {
+            return Err(Diag::fatal(code::READBACK, Boundary::Platform)
+                .with_detail("missing mapped screen"));
+        };
+        {
+            let slice = buffer.slice(..);
+            let mapped = slice.get_mapped_range().map_err(|err| {
+                Diag::fatal(code::READBACK, Boundary::Platform)
+                    .with_detail(format!("screen map: {err}"))
+            })?;
+            append_rows(
+                output,
+                &mapped,
+                width as usize * 4,
+                height as usize,
+                stride as usize,
+                lanes,
+            );
+        }
+        buffer.unmap();
+        Ok(self.transfer)
+    }
+}
+
+fn append_rows(
+    out: &mut Vec<u8>,
+    src: &[u8],
+    row: usize,
+    height: usize,
+    stride: usize,
+    lanes: usize,
+) {
+    let offset = out.len();
+    out.resize(offset + height * row, 0);
+    let dst = &mut out[offset..];
+    let copy = |(src, dst): (&[u8], &mut [u8])| {
+        if stride == row {
+            for (s, d) in src.chunks(16384).zip(dst.chunks_mut(16384)) {
+                d.copy_from_slice(s);
+                crate::opaque_bytes(d);
+            }
+        } else {
+            for (s, d) in src.chunks(stride).zip(dst.chunks_mut(row)) {
+                d.copy_from_slice(&s[..row]);
+                crate::opaque_bytes(d);
+            }
+        }
+    };
+    if lanes <= 1 || dst.len() < 512 * 1024 {
+        copy((src, dst));
+        return;
+    }
+    let rows = height.div_ceil(lanes.min(4));
+    std::thread::scope(|scope| {
+        let mut parts = src.chunks(rows * stride).zip(dst.chunks_mut(rows * row));
+        if let Some(last) = parts.next_back() {
+            for part in parts {
+                scope.spawn(move || copy(part));
+            }
+            copy(last);
+        }
+    });
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    #[test]
+    fn packed_and_padded_packets_keep_header_and_exact_pixels() {
+        for (width, height) in [
+            (1usize, 1usize),
+            (1152, 720),
+            (1280, 720),
+            (853, 479),
+            (257, 601),
+        ] {
+            let row = width * 4;
+            let stride = row.next_multiple_of(256);
+            let src: Vec<_> = (0..stride * height)
+                .map(|n| (n.wrapping_mul(13) ^ (n >> 9)) as u8)
+                .collect();
+            let mut expected = vec![7; 56];
+            for line in src.chunks_exact(stride) {
+                for px in line[..row].chunks_exact(4) {
+                    expected.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+            for lanes in 1..=4 {
+                let mut got = vec![7; 56];
+                append_rows(&mut got, &src, row, height, stride, lanes);
+                assert!(got == expected, "{width}x{height}, lanes={lanes}");
+            }
+        }
     }
 }

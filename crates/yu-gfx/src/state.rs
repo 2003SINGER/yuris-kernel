@@ -1493,9 +1493,9 @@ impl GfxState {
                 // 2. 目标在压缩时还活着、本帧稍后 `COPY2+CGEND` 的加工链,
                 //    复制只拿到命令时刻裸基图,丢 tint/MERGE。
                 // 性能实验用 `YU_GFX_COMPACT_IMAGE_LOG=1` 显式开启。
-                if compact_image_log_enabled() {
-                    self.compact_baked_image_log();
-                }
+                // Default-on bounded history for invisible layers: hidden blur5
+                // ops carrying glyph snapshots no longer accumulate in long play.
+                self.compact_baked_image_log();
             }
             VmEvent::FrameEnd { frame } => {
                 self.frame = *frame;
@@ -2402,7 +2402,7 @@ impl GfxState {
     /// **默认不启用**(见 `FrameStart` 调用点的两条回归);仅
     /// `YU_GFX_COMPACT_IMAGE_LOG=1` 时用于长会话性能实验。
     fn compact_baked_image_log(&mut self) {
-        const COMPACT_MIN: usize = 4_096;
+        const COMPACT_MIN: usize = 2_048;
         if self.image_log.len() < COMPACT_MIN || self.frame % 60 != 0 {
             return;
         }
@@ -2425,6 +2425,14 @@ impl GfxState {
                 return true;
             };
             if protected.contains(target) {
+                return true;
+            }
+            // Only compact already-baked history of invisible layers (hidden
+            // glyph scratch / buffer layers).  Visible layers keep their full
+            // write history because COPY2 screen snapshots and transitions
+            // may replay it at command time.  TextureRef::None animation
+            // outputs are produced only from history, so never compact them.
+            if node.layer.visible || matches!(node.layer.texture, TextureRef::None) {
                 return true;
             }
             !baked.get(target).is_some_and(|(tex, alpha, seq)| {
@@ -7347,11 +7355,11 @@ impl GfxState {
         // 精灵(`es.SP.LOADCGT` → `es.CGACT_SIZE`)把字画进隐藏缓冲层
         // `SPLBUF<n>`(`E=0`),再 `SIZE` 到显示层;缓冲层不可见,后端不会在
         // 「层绘制」时为它合成文字,必须在命令时刻随 op 冻结(与 `CopyOp.texts`
-        // 同一语义)。原地加工不冻结:目标层文字照旧走下面的保守清空
-        // (命令序重放未落地,DIV-GFX-076 §4)。
+        // 同一语义)。原地 BLUR5 也要在清空前冻结字形，否则模糊只会读到空的
+        // alpha 面。后续绘制复用同一暂存层，不能用帧末的文字代替这份快照。
         let (texts, texts_signature) = if executable
-            && explicit_target
-            && target.as_ref() != Some(source)
+            && ((explicit_target && target.as_ref() != Some(source))
+                || matches!(&image_action, ImageAction::Other("blur5")))
             && image_action.reads_source_pixels()
         {
             self.source_text_snapshot(source)
@@ -10140,6 +10148,9 @@ fn hash_image_op(h: &mut impl Hasher, image: &ImageOp) {
         None => 0u8.hash(h),
     }
     image.action.name().hash(h);
+    if !image.texts.is_empty() {
+        image.texts_signature.hash(h);
+    }
     match &image.set {
         Some(value) => {
             1u8.hash(h);

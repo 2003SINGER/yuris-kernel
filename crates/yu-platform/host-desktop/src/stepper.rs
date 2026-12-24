@@ -639,13 +639,34 @@ impl Stepper {
         std::fs::create_dir_all(&dir)
             .map_err(|error| format!("建目录 {} 失败: {error}", dir.display()))?;
         self.ensure_session(&dir)?;
+        // `YURIS_STEP_SHA=1`(fast4-redraw 逐帧像素对拍): 不落盘 PNG(省 11.5GB /
+        // 大几百秒 I/O),只把 `yu_render_core::png::png_bytes` 的同一确定性
+        // PNG 字节做 SHA-256 写进 `screen.sha256`——与基线
+        // `work/unmodified/stepcap/frames_sha256.csv` 的文件 SHA 完全同口径。
+        let step_sha = self.save_png && std::env::var_os("YURIS_STEP_SHA").is_some();
         let mut png_name = Value::Null;
+        let mut png_sha: Option<String> = None;
         if self.save_png {
             if let Some(surface) = &item.surface {
-                let name = format!("f{:06}.png", item.host_frame);
-                yu_render_core::png::write_png(dir.join(&name), surface)
-                    .map_err(|error| format!("写 {} 失败: {error}", name))?;
-                png_name = Value::String(name);
+                if step_sha {
+                    let bytes = yu_render_core::png::png_bytes(surface)
+                        .map_err(|error| format!("编码帧画面失败: {error}"))?;
+                    use sha2::{Digest, Sha256};
+                    let mut h = Sha256::new();
+                    h.update(&bytes);
+                    let digest = h.finalize();
+                    let mut s = String::with_capacity(64);
+                    for b in digest.iter() {
+                        use std::fmt::Write as _;
+                        let _ = write!(&mut s, "{b:02x}");
+                    }
+                    png_sha = Some(s);
+                } else {
+                    let name = format!("f{:06}.png", item.host_frame);
+                    yu_render_core::png::write_png(dir.join(&name), surface)
+                        .map_err(|error| format!("写 {} 失败: {error}", name))?;
+                    png_name = Value::String(name);
+                }
             }
         }
         if let Some(screen) = item.record.get_mut("screen").and_then(|v| match v {
@@ -653,6 +674,9 @@ impl Stepper {
             _ => None,
         }) {
             screen.insert("png".to_string(), png_name);
+            if let Some(sha) = png_sha {
+                screen.insert("sha256".to_string(), Value::String(sha));
+            }
         }
         item.record.insert(
             "phase".to_string(),

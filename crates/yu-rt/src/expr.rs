@@ -701,16 +701,19 @@ impl<'a> Evaluator<'a> {
             0x48 | 0x56 | 0x76 => {
                 let r = var_of(ins).ok_or_else(|| malformed(ins, "变量引用载荷不是 3 字节"))?;
                 if ins.op == 0x48 {
-                    let v = self.access.read(r, &[])?;
-                    // 整数模式只认 i64 槽:FLT 变量取值向零截断(§3.9.3 的
-                    // 整数路径由 `0x7b99c4` 锁定,不因值类型回退浮点)。
                     let v = if self.int_flavor {
-                        match v {
+                        // 整数模式只认 i64 槽:FLT 变量取值向零截断(§3.9.3 的
+                        // 整数路径由 `0x7b99c4` 锁定,不因值类型回退浮点)。
+                        match self.access.read(r, &[])? {
                             Value::Float(f) => Value::Int(f as i64),
                             other => other,
                         }
+                    } else if let Some(value) = self.access.read_scalar_int(r)? {
+                        // 标量 Int 快路径:不构造/克隆通用 Value,也不走
+                        // eval_window → simple 的另一层分发。非 Int 回退原路径。
+                        Value::Int(value)
                     } else {
-                        v
+                        self.access.read(r, &[])?
                     };
                     stack.push(Slot::Val(v));
                 } else {

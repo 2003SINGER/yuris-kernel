@@ -742,6 +742,10 @@ pub struct VariableStore {
     /// 每次可观察状态变化 +1。`VARACT[INIT]` 的“同掩码且期间无写入”
     /// 快速路径用它判断是否需要真的重建全局槽。
     generation: u64,
+    /// Shadow-only write trace (fast4 native differential validation). Off by
+    /// default; zero cost beyond one bool check per mutation.
+    trace_enabled: bool,
+    trace_writes: Vec<VarRef>,
     /// 多维数组允许用较少下标访问(v555 商业剧本;由 VM 从
     /// [`SemanticProfile::partial_index`] 注入,旧版保持 false)。
     pub partial_index: bool,
@@ -812,6 +816,213 @@ impl VariableStore {
         self.cell(r)
     }
 
+    /// 一维 INT 数组元素快速读取（非 INT/非一维/越界返回 `None`，
+    /// 调用方回退到 [`Self::read`] 保持原有错误与转换语义）。
+    #[inline]
+    pub fn int_at(&self, r: VarRef, index: i64) -> Option<i64> {
+        let slot = self.cell(r)?;
+        if slot.ty != ElemType::Int || slot.dims.len() != 1 || index < 0 {
+            return None;
+        }
+        match slot.data.get(index as usize) {
+            Some(Value::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// 一维 INT 数组的声明长度；非 INT/非一维返回 `None`。
+    #[inline]
+    pub fn int_array_len(&self, r: VarRef) -> Option<usize> {
+        let slot = self.cell(r)?;
+        if slot.ty == ElemType::Int && slot.dims.len() == 1 {
+            Some(slot.dims[0])
+        } else {
+            None
+        }
+    }
+
+    /// 标量 INT 快速写入（调用方已用 `shape` 验证类型/维数）。
+    /// 二维 INT 数组的 `(rows, cols)`；类型/维数不符返回 `None`。
+    #[inline]
+    pub fn int_2d_dims(&self, r: VarRef) -> Option<(usize, usize)> {
+        let slot = self.cell(r)?;
+        if slot.ty == ElemType::Int && slot.dims.len() == 2 {
+            Some((slot.dims[0], slot.dims[1]))
+        } else {
+            None
+        }
+    }
+
+    /// 二维 STR 数组的 `(rows, cols)`；类型/维数不符返回 `None`。
+    #[inline]
+    pub fn str_2d_dims(&self, r: VarRef) -> Option<(usize, usize)> {
+        let slot = self.cell(r)?;
+        if slot.ty == ElemType::Str && slot.dims.len() == 2 {
+            Some((slot.dims[0], slot.dims[1]))
+        } else {
+            None
+        }
+    }
+
+    /// 读取二维 INT 元素；形状不符/越界/非 INT 返回 `None`。
+    #[inline]
+    pub fn int_2d_get(&self, r: VarRef, row: usize, col: usize) -> Option<i64> {
+        let slot = self.cell(r)?;
+        if slot.ty != ElemType::Int
+            || slot.dims.len() != 2
+            || row >= slot.dims[0]
+            || col >= slot.dims[1]
+        {
+            return None;
+        }
+        match slot.data.get(row * slot.dims[1] + col) {
+            Some(Value::Int(value)) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// 写入二维 INT 元素（调用方已用 `int_2d_dims` 验证形状）。与 `write`
+    /// 同口径，值有变化时递增 generation，返回 `Some(changed)`。
+    #[inline]
+    pub fn int_2d_set(&mut self, r: VarRef, row: usize, col: usize, value: i64) -> Option<bool> {
+        let changed = {
+            let slot = self.cell_mut(r)?;
+            if slot.ty != ElemType::Int
+                || slot.dims.len() != 2
+                || row >= slot.dims[0]
+                || col >= slot.dims[1]
+            {
+                return None;
+            }
+            let elem = slot.data.get_mut(row * slot.dims[1] + col)?;
+            if !matches!(elem, Value::Int(_)) {
+                return None;
+            }
+            if matches!(elem, Value::Int(old) if *old == value) {
+                false
+            } else {
+                *elem = Value::Int(value);
+                true
+            }
+        };
+        if changed {
+            self.bump_traced(r);
+        }
+        Some(changed)
+    }
+
+    /// 将一个二维 INT 元素清为 0；`None` = 形状不符/越界，`Some(changed)` =
+    /// 是否需要实际写（已是 0 时跳过并保持 generation 不变）。
+    /// 调用方须先用 `int_2d_dims` 验证整体形状，避免部分写入后才发现越界。
+    #[inline]
+    pub fn int_2d_clear(&mut self, r: VarRef, row: usize, col: usize) -> Option<bool> {
+        let changed = {
+            let slot = self.cell_mut(r)?;
+            if slot.ty != ElemType::Int
+                || slot.dims.len() != 2
+                || row >= slot.dims[0]
+                || col >= slot.dims[1]
+            {
+                return None;
+            }
+            let some = slot.data.get_mut(row * slot.dims[1] + col)?;
+            if !matches!(some, Value::Int(_)) {
+                return None;
+            }
+            if matches!(some, Value::Int(0)) {
+                false
+            } else {
+                *some = Value::Int(0);
+                true
+            }
+        };
+        if changed {
+            self.bump_traced(r);
+        }
+        Some(changed)
+    }
+
+    /// 将一个二维 STR 元素清为空串；语义同 [`Self::int_2d_clear`]。
+    #[inline]
+    pub fn str_2d_clear(&mut self, r: VarRef, row: usize, col: usize) -> Option<bool> {
+        let changed = {
+            let slot = self.cell_mut(r)?;
+            if slot.ty != ElemType::Str
+                || slot.dims.len() != 2
+                || row >= slot.dims[0]
+                || col >= slot.dims[1]
+            {
+                return None;
+            }
+            let some = slot.data.get_mut(row * slot.dims[1] + col)?;
+            let Value::Str(bytes) = some else {
+                return None;
+            };
+            if bytes.is_empty() {
+                false
+            } else {
+                bytes.clear();
+                true
+            }
+        };
+        if changed {
+            self.bump_traced(r);
+        }
+        Some(changed)
+    }
+
+    /// 与 [`Self::write`] 的可观察结果一致：写入值并递增 store generation。
+    #[inline]
+    pub fn set_int_scalar(&mut self, r: VarRef, value: i64) -> bool {
+        let changed = {
+            let Some(slot) = self.cell_mut(r) else {
+                return false;
+            };
+            if slot.ty != ElemType::Int || !slot.is_scalar() {
+                return false;
+            }
+            let Some(first) = slot.data.first_mut() else {
+                return false;
+            };
+            if !matches!(first, Value::Int(_)) {
+                return false;
+            }
+            *first = Value::Int(value);
+            true
+        };
+        if changed {
+            self.bump_traced(r);
+        }
+        changed
+    }
+
+    /// 一维 INT 数组元素快速写入（调用方已用 `int_array_len` 验证类型/长度）。
+    /// 与 [`Self::write`] 同口径：元素保持 INT，写入后递增 generation。
+    #[inline]
+    pub fn set_int_at(&mut self, r: VarRef, index: i64, value: i64) -> bool {
+        let changed = {
+            let Some(slot) = self.cell_mut(r) else {
+                return false;
+            };
+            if slot.ty != ElemType::Int || slot.dims.len() != 1 || index < 0 {
+                return false;
+            }
+            let Some(elem) = slot.data.get_mut(index as usize) else {
+                return false;
+            };
+            if !matches!(elem, Value::Int(_)) {
+                return false;
+            }
+            *elem = Value::Int(value);
+            true
+        };
+        if changed {
+            self.bump_traced(r);
+        }
+        changed
+    }
+
+
     /// 按**槽号**查找变量(不依赖表达式编码里的 `@`/`$` 前缀)。
     ///
     /// v555 的 `_STR(slot, index)` / `_INT(slot, index)` 只用槽号访问
@@ -864,7 +1075,7 @@ impl VariableStore {
             }
             table[index] = Some(Box::new(slot));
         }
-        self.bump();
+        self.bump_traced(r);
     }
 
     /// 声明并**尽量复用已有存储**:类型/维数不变时只重置元素值。
@@ -878,7 +1089,7 @@ impl VariableStore {
                 for value in &mut slot.data {
                     *value = coerce_to(ty, init);
                 }
-                self.bump();
+                self.bump_traced(r);
                 return;
             }
         }
@@ -892,6 +1103,26 @@ impl VariableStore {
 
     fn bump(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Arm the shadow-only write trace (clears previous entries).
+    pub(crate) fn trace_start(&mut self) {
+        self.trace_enabled = true;
+        self.trace_writes.clear();
+    }
+
+    /// Disarm and return the trace collected since `trace_start`.
+    pub(crate) fn trace_finish(&mut self) -> Vec<VarRef> {
+        self.trace_enabled = false;
+        std::mem::take(&mut self.trace_writes)
+    }
+
+    #[inline]
+    fn bump_traced(&mut self, r: VarRef) {
+        if self.trace_enabled {
+            self.trace_writes.push(r);
+        }
+        self.bump();
     }
 
     /// 改变一维数组长度,**保留已有元素**(新增元素取类型零值)。
@@ -931,7 +1162,7 @@ impl VariableStore {
         let ty = slot.ty;
         slot.data.resize(new_len, ty.default_value());
         slot.dims[0] = new_len;
-        self.bump();
+        self.bump_traced(r);
         Ok(())
     }
 
@@ -967,7 +1198,7 @@ impl VariableStore {
                 slot.data[n - 1] = slot.ty.default_value();
             }
         }
-        self.bump();
+        self.bump_traced(r);
         Ok(())
     }
 
@@ -988,7 +1219,7 @@ impl VariableStore {
             table.get_mut(index).and_then(Option::take).map(|b| *b)
         };
         if removed.is_some() {
-            self.bump();
+            self.bump_traced(r);
         }
         removed
     }
@@ -1029,6 +1260,16 @@ impl VariableStore {
         if slot.is_scalar() && indices.is_empty() {
             return Ok(slot.data[0].clone());
         }
+        // 热路径: es_sprite 等脚本每帧大量读一维 Int 数组(@2945[i] 之类)。
+        // 该形态无需经过通用 low-level 的 flat_offset 维度循环。
+        if slot.ty == ElemType::Int && slot.dims.len() == 1 && indices.len() == 1 {
+            let index = indices[0];
+            if index >= 0 {
+                if let Some(Value::Int(value)) = slot.data.get(index as usize) {
+                    return Ok(Value::Int(*value));
+                }
+            }
+        }
         // 引擎 opcode 0x48:数组变量不带下标时读 0 号元素(§3.10)。
         let flat = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
         Ok(slot.data[flat].clone())
@@ -1053,13 +1294,13 @@ impl VariableStore {
         let ty = slot.ty;
         if slot.is_scalar() && indices.is_empty() {
             slot.data[0] = coerce_to(ty, value);
-            self.bump();
+            self.bump_traced(r);
             return Ok(());
         }
         let stored = coerce_to(ty, value);
         let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
         slot.data[flat] = stored;
-        self.bump();
+        self.bump_traced(r);
         Ok(())
     }
 
@@ -1093,13 +1334,21 @@ impl VariableStore {
         let ty = slot.ty;
         if slot.is_scalar() && indices.is_empty() {
             slot.data[0] = coerce_to_owned(ty, value);
-            self.bump();
+            self.bump_traced(r);
             return Ok(());
+        }
+        if slot.ty == ElemType::Int && slot.dims.len() == 1 && indices.len() == 1 {
+            let index = indices[0];
+            if index >= 0 && (index as usize) < slot.data.len() {
+                slot.data[index as usize] = coerce_to_owned(ty, value);
+                self.bump_traced(r);
+                return Ok(());
+            }
         }
         let stored = coerce_to_owned(ty, value);
         let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
         slot.data[flat] = stored;
-        self.bump();
+        self.bump_traced(r);
         Ok(())
     }
 
@@ -1130,7 +1379,7 @@ impl VariableStore {
             ));
         }
         slot.data = data;
-        self.bump();
+        self.bump_traced(r);
         Ok(())
     }
 

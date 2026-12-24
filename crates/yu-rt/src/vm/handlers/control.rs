@@ -192,7 +192,8 @@ impl Vm {
     /// 策略集中在这里:两处各写一份时曾经分叉过 —— `ELSE` 用 `?` 抛出,
     /// 通用错误处理「留痕后继续下一条」,于是直接落进 else 体。
     pub(super) fn eval_condition(&mut self, st: &mut ExecState, w: &CmdWindow) -> Result<bool, VmError> {
-        match self.eval_window(st, w) {
+        // 条件只需要真值;走借用入口避免为常量字符串等白 clone 一份 Value。
+        match self.eval_window_ref(st, w) {
             Ok(v) => Ok(v.truthy()?),
             Err(d) => {
                 let recoverable = matches!(
@@ -210,6 +211,15 @@ impl Vm {
 
     /// `IF`:手册 `control/if.html`;引擎 §3.13(块帧 + 假分支跳 `item[2].length`,
     /// 为 0 则跳块出口)。
+    ///
+    /// 可选 S1 快路径（`YURIS_IF_SKIP=1|on`，默认关）：`IF(false)` 且
+    /// `else_pc == 0`、出口组是相邻 `IFEND` 时，本函数在完成与解释器相同
+    /// 的压帧/求值/`Jump` 事件/`st.pc = to` 后，按 `op_ifend` 语义弹掉
+    /// 刚压的 if 帧、`base_a = if_stack.len()`，直接 `st.pc = end_pc + 1`
+    /// （即原路径下一条 IFEND 的下一 pc），省掉一次 IFEND dispatch。
+    /// 只有 `Vm::if_skip_effective()` 为真才走：非 record_events、非逐条
+    /// profile（诊断 override `YURIS_IF_SKIP_PROFILE=1` 除外）、无 pump_cap、
+    /// 无 other 工位。失败/不满足形态完全走原解释器路径。
     pub(super) fn op_if(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
         if cmd.windows.len() < 3 {
             return Err(windows_error(cmd, "IF 需要 3 个窗口(条件/ELSE 目标/出口)").into());
@@ -236,18 +246,55 @@ impl Vm {
         // 条件求值:可恢复失败(Unimplemented)⇒ 记诊断并按「假」处理;
         // Fatal 照常抛出(任务终止)。
         let truthy = self.eval_condition(st, &cmd.windows[0])?;
+        if self.if_stats_enabled {
+            self.if_stats_cur.total = self.if_stats_cur.total.saturating_add(1);
+        }
         if truthy {
+            if self.if_stats_enabled {
+                self.if_stats_cur.taken = self.if_stats_cur.taken.saturating_add(1);
+                if cmd.windows[1].rec.length != 0 {
+                    self.if_stats_cur.taken_with_else =
+                        self.if_stats_cur.taken_with_else.saturating_add(1);
+                } else {
+                    self.if_stats_cur.taken_no_else =
+                        self.if_stats_cur.taken_no_else.saturating_add(1);
+                }
+            }
             return Ok(StepOutcome::Continue);
         }
         let else_pc = cmd.windows[1].rec.length;
         let to = if else_pc != 0 { else_pc } else { end_pc };
         if to == 0 {
+            if self.if_stats_enabled {
+                self.if_stats_cur.false_error =
+                    self.if_stats_cur.false_error.saturating_add(1);
+            }
             return Err(diag::fatal(
                 code::rt::CMD_WINDOWS,
                 Boundary::Script,
                 "IF 假分支目标为 0(ELSE 目标与出口都未给)",
             )
             .into());
+        }
+        // 静态形态只在 `fill_cmd` 算一次：`IF` + `else_pc == 0` + 出口组是
+        // `IFEND`。这是 S1 的唯一候选形态；false→ELSE、true 都保持原路径。
+        let candidate = else_pc == 0 && cmd.if_false_target_ifend;
+        if self.if_stats_enabled {
+            if else_pc != 0 {
+                self.if_stats_cur.false_else =
+                    self.if_stats_cur.false_else.saturating_add(1);
+            } else if candidate {
+                self.if_stats_cur.false_ifend =
+                    self.if_stats_cur.false_ifend.saturating_add(1);
+                let slot = self
+                    .if_stats_candidate_sites
+                    .entry((st.script_id, cmd.pc, end_pc))
+                    .or_insert(0);
+                *slot = slot.saturating_add(1);
+            } else {
+                self.if_stats_cur.false_other =
+                    self.if_stats_cur.false_other.saturating_add(1);
+            }
         }
         self.emit_flow(VmEvent::Jump {
             frame: self.frame(),
@@ -257,6 +304,31 @@ impl Vm {
             to_script: st.script_id,
             kind: JumpKind::IfFalse,
         });
+        // S1 快速弹栈：完全照抄下一条 `IFEND` 的净效果（pop + base_a），并把
+        // pc 设成原路径执行完 IFEND 后 step_one 自增得到的 end_pc + 1。
+        // 不触碰 loops / @48 / task 等待 / 调用栈 / yield。
+        if candidate && self.if_skip_effective() {
+            if st.if_stack.pop().is_some() {
+                st.base_a = st.if_stack.len() as u8;
+                st.pc = end_pc.wrapping_add(1);
+                self.if_skip_hits = self.if_skip_hits.saturating_add(1);
+                if self.if_stats_enabled {
+                    self.if_stats_cur.skip_hits =
+                        self.if_stats_cur.skip_hits.saturating_add(1);
+                }
+                if self.if_skip_debug
+                    && self
+                        .if_skip_logged
+                        .insert((st.script_id, cmd.pc, end_pc))
+                {
+                    eprintln!(
+                        "[ifskip] hit script={} pc={} end={} frame={}",
+                        st.script_id, cmd.pc, end_pc, self.frame
+                    );
+                }
+                return Ok(StepOutcome::Continue);
+            }
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }

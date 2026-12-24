@@ -920,7 +920,7 @@ fn apply_image_op(
     let mut texture = texture;
     // 源面的覆盖纹理若已是显示用文字合成结果(`text_override_ids`),
     // 字已在像素里,不再叠一遍命令时刻快照。
-    if filter_from_source
+    if (filter_from_source || matches!(&image.action, ImageAction::Other("blur5")))
         && !image.texts.is_empty()
         && !st.text_override_ids.contains(&image.source)
     {

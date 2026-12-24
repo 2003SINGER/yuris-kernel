@@ -27,8 +27,8 @@
 //!    逻辑网格,不重采样(与 soft `apply_image_op` 的“无区域复用源纹理”
 //!    及既有 wgpu `Override::Uv` 同口径);只有像素动作(填充/合成/过渡/
 //!    滤镜/文本/复制落点)才物化。
-//! 4. 池只在**帧末**回收未被引用的内容纹理(快照/文本/别名持有 `Rc` ⇒
-//!    自动钉住,计数 > 1 时不入池)。
+//! 4. 常驻内容、别名、快照均以 `Rc` 钉住。只有命令序纹理 pass 中的
+//!    最后一次读取已经登记、且仅剩 keepalive 的画布可在同帧再次写入。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
@@ -198,9 +198,9 @@ const POOL_PER_SIZE: usize = 4;
 /// 放行这个尺寸,下一帧的同尺寸写入才能直接从池里取回,不必向驱动
 /// 重新申请 17.8MB。24MB 覆盖 1332×3351,同时拒绝异常的超大临时表面。
 const POOL_MAX_TEXTURE_BYTES: usize = 24 * 1024 * 1024;
-/// 池内总字节上限:超出时丢弃最旧的尺寸组(不静默:计数在诊断里)。
-/// 64MB ≈ 3 张 1332×3351,覆盖过渡链的跨帧轮换并留一张余量。
-const POOL_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// 池内总字节上限:超出时拒绝本次回收(不静默:计数在诊断里)。
+/// 限制空闲显存，同时容纳一张 1332×3351 的过渡画布。
+const POOL_MAX_BYTES: usize = 24 * 1024 * 1024;
 /// 单张表面上限(4096² RGBA = 64MB;超过 128MB 一定是畸形尺寸)。
 const MAX_SURFACE_BYTES: usize = 128 * 1024 * 1024;
 /// 常驻层表面的总预算(GPU 还要放资产/交换链/快照;2GB 沿用 `TargetSet`)。
@@ -209,7 +209,7 @@ const MAX_SURFACE_TOTAL_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// 图层表面表 + 纹理池。
 pub struct LayerSurfaces {
     layers: BTreeMap<LayerId, LayerState>,
-    pool: BTreeMap<(u32, u32), Vec<Rc<TexRef>>>,
+    pool: BTreeMap<(u32, u32), Vec<TexRef>>,
     /// `TRIM` 的非资产源裁剪边界缓存:`(纹理 id, 内容 hash, mask) → 边界`。
     ///
     /// 非资产源(快照/过渡/合成结果)没有 CPU 像素,旧路径每次 TRIM 都整图
@@ -221,9 +221,16 @@ pub struct LayerSurfaces {
     /// 只有这些纹理允许进池。资产的 `TexRef`(由 `resolve_ref` 临时包
     /// 出来)也长得一样,但绝不能入池 —— 否则池会把游戏资产当成可清写
     /// 的画布复用,直接破坏资产像素(`SIZE2` 从资产层取图时最容易踩到)。
-    /// id 进程内单调、永不复用;集合只增不减,但每项 8 字节、用哈希集
-    /// 保证 acquire 的成员判定是 O(1)(旧 BTreeSet 是 O(log n))。
-    owned_textures: rustc_hash::FxHashSet<u64>,
+    /// 本表为每张借出的纹理持有一个引用，最后一个读者释放后统一回收。
+    owned_textures: BTreeMap<u64, Rc<TexRef>>,
+    /// 规划阶段还没提交本帧的写入，CPU 不能读到前一用途的像素。
+    recycled: rustc_hash::FxHashSet<u64>,
+    /// 稳定的回收顺序与内容 id 独立。旧池中相同尺寸按分配顺序归还，
+    /// 规划期 CPU 读取能观察到这个次序。
+    order: rustc_hash::FxHashMap<u64, u64>,
+    /// 原来会销毁的存储，仅用来代替新建纹理。
+    spare: std::collections::VecDeque<TexRef>,
+    spare_bytes: usize,
     frame: u64,
     next_revision: u64,
     pooled_bytes: usize,
@@ -247,7 +254,11 @@ impl LayerSurfaces {
             layers: BTreeMap::new(),
             pool: BTreeMap::new(),
             content_trim: BTreeMap::new(),
-            owned_textures: rustc_hash::FxHashSet::default(),
+            owned_textures: BTreeMap::new(),
+            recycled: rustc_hash::FxHashSet::default(),
+            order: Default::default(),
+            spare: Default::default(),
+            spare_bytes: 0,
             frame: 0,
             next_revision: 1,
             pooled_bytes: 0,
@@ -261,6 +272,18 @@ impl LayerSurfaces {
     pub fn begin_frame(&mut self, frame: u64) {
         self.frame = frame;
         self.stats = SurfaceStats::default();
+        self.recycled.clear();
+        // 昨帧仍被引用的内容可能已在换层或结束规划时释放。
+        let mut owned = std::mem::take(&mut self.owned_textures);
+        owned.retain(|_, tex| {
+            if Rc::strong_count(tex) != 1 {
+                return true;
+            }
+            self.order.remove(&tex.id);
+            self.retire((**tex).clone());
+            false
+        });
+        self.owned_textures = owned;
         self.stats.live_surfaces = self.live_textures();
     }
 
@@ -351,12 +374,6 @@ impl LayerSurfaces {
             if let Some((_, _, saved)) = &state.retry_prefix {
                 out.insert(saved.tex.id);
             }
-        }
-        // 池里的纹理仍由本表持有,下一帧 `acquire` 会直接复用;保留其
-        // bind group 可以避免「复用同一张纹理却每帧重建 group」。
-        // 池有 64MB 上限,随 trim/drop 淘汰后下一步自然剪掉。
-        for tex in self.pool.values().flatten() {
-            out.insert(tex.id);
         }
     }
 
@@ -588,6 +605,87 @@ impl LayerSurfaces {
         self.content_trim.insert(key, bounds);
     }
 
+    pub(crate) fn release_order(&self, id: u64) -> u64 {
+        self.order.get(&id).copied().unwrap_or(id)
+    }
+
+    fn retire(&mut self, tex: TexRef) {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        if tex.bytes() > LIMIT {
+            self.dropped_pooled += 1;
+            return;
+        }
+        self.spare_bytes += tex.bytes();
+        self.spare.push_back(tex);
+        while self.spare_bytes > LIMIT || self.spare.len() > 96 {
+            self.spare_bytes -= self.spare.pop_front().expect("nonempty spare").bytes();
+            self.dropped_pooled += 1;
+        }
+    }
+
+    fn track(&mut self, tex: TexRef) -> Rc<TexRef> {
+        let tex = Rc::new(tex);
+        self.owned_textures.insert(tex.id, tex.clone());
+        tex
+    }
+
+    fn reuse(&mut self, mut tex: TexRef) -> Rc<TexRef> {
+        // 物理存储可以相同，内容身份必须更新（裁剪、快照、绑定缓存）。
+        tex.id = crate::textures::allocate_texture_id();
+        self.recycled.insert(tex.id);
+        self.stats.reused += 1;
+        self.track(tex)
+    }
+
+    pub(crate) fn recycled_this_frame(&self, id: u64) -> bool {
+        self.recycled.contains(&id)
+    }
+
+    /// 仅供严格按命令序编码、完整覆盖目标的纹理 pass 使用。
+    /// 已登记的 pass 通过独立的 view/texture 表保留旧 id。不能对文本预处理、
+    /// 延迟写入、宿主纹理或仍有层/快照引用的表面使用这种复用。
+    pub(crate) fn acquire_pass(
+        &mut self,
+        ctx: &GpuContext,
+        width: u32,
+        height: u32,
+        what: &'static str,
+        keepalive: &mut BTreeMap<u64, Rc<TexRef>>,
+    ) -> Result<Rc<TexRef>, String> {
+        if self.pool.get(&(width, height)).is_none_or(Vec::is_empty) {
+            // 两个引用分别由本表和 keepalive 持有，任何第三个读者都会阻止复用。
+            // 原池按稳定顺序最多接收四张，只借用超过容量、确定不会入池的目标。
+            let mut available = keepalive.iter().filter_map(|(&id, tex)| {
+                (tex.width == width
+                    && tex.height == height
+                    && Rc::strong_count(tex) == 2
+                    && self.owned_textures.contains_key(&id))
+                .then_some(id)
+            });
+            let mut newest = None;
+            for _ in 0..=POOL_PER_SIZE {
+                let Some(id) = available.next() else {
+                    return self.acquire(ctx, width, height, what);
+                };
+                newest = Some(newest.map_or(id, |other| {
+                    if self.release_order(id) > self.release_order(other) {
+                        id
+                    } else {
+                        other
+                    }
+                }));
+            }
+            if let Some(id) = newest {
+                self.order.remove(&id);
+                keepalive.remove(&id);
+                if let Some(tex) = self.owned_textures.remove(&id).and_then(Rc::into_inner) {
+                    return Ok(self.reuse(tex));
+                }
+            }
+        }
+        self.acquire(ctx, width, height, what)
+    }
+
     /// 为新内容申请一张纹理(池内同尺寸复用优先)。
     ///
     /// `what` 只用于 OOM 诊断定位;尺寸非法/超预算返回 `Err`(调用方按
@@ -606,13 +704,23 @@ impl LayerSurfaces {
         if bytes > MAX_SURFACE_BYTES {
             return Err(format!("gpu.surface.too_large {width}x{height}"));
         }
-        if let Some(list) = self.pool.get_mut(&(width, height)) {
-            if let Some(tex) = list.pop() {
-                self.pooled_bytes = self.pooled_bytes.saturating_sub(tex.bytes());
-                self.stats.reused += 1;
-                self.owned_textures.insert(tex.id);
-                return Ok(tex);
-            }
+        if let Some(tex) = self.pool.get_mut(&(width, height)).and_then(Vec::pop) {
+            self.pooled_bytes -= tex.bytes();
+            let mut tex = tex;
+            let order = tex.id;
+            tex.id = crate::textures::allocate_texture_id();
+            self.order.insert(tex.id, order);
+            self.stats.reused += 1;
+            return Ok(self.track(tex));
+        }
+        if let Some(index) = self
+            .spare
+            .iter()
+            .rposition(|tex| tex.width == width && tex.height == height)
+        {
+            let tex = self.spare.remove(index).expect("matched spare");
+            self.spare_bytes -= tex.bytes();
+            return Ok(self.reuse(tex));
         }
         if self.live_bytes() + bytes > MAX_SURFACE_TOTAL_BYTES {
             // 先清池;仍不够就显式拒绝(不静默降级)。
@@ -655,8 +763,7 @@ impl LayerSurfaces {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.stats.created += 1;
         let id = crate::textures::allocate_texture_id();
-        self.owned_textures.insert(id);
-        Ok(Rc::new(TexRef {
+        Ok(self.track(TexRef {
             id,
             width,
             height,
@@ -673,61 +780,46 @@ impl LayerSurfaces {
             state.last_frame = self.frame;
             live.contains(id)
         });
-        self.trim_pool();
+        self.pool.retain(|_, list| !list.is_empty());
         self.stats.live_surfaces = self.live_textures();
         // `live_bytes` 原来只算 surfaces 的常驻表面;漏了这一行会让诊断里的
         // `live=?/0MB` 永远是 0,看不出常驻显存趋势。
         self.stats.live_bytes = self.live_bytes();
         self.stats.pooled = self.pool.values().map(Vec::len).sum();
-        self.stats.pooled_bytes = self.pooled_bytes;
+        self.stats.pooled_bytes = self.pooled_bytes + self.spare_bytes;
+        self.stats.pooled += self.spare.len();
     }
 
-    /// 把一张不再被层内容引用的纹理放回池(强引用 > 1 说明还有快照/别名
+    /// 把一张不再被层内容引用的纹理放回池(除表与传入参数外还有快照/别名
     /// 持有 ⇒ 不入池,等最后一个持有者释放时自然回收)。
     ///
     /// 只接受本表 `acquire` 出来的表面:资产/快照的 `TexRef` 长得一样,
     /// 入池后会被当成可清写的画布复用,直接破坏游戏资产。
     pub fn release(&mut self, tex: Rc<TexRef>) {
-        if !self.owned_textures.contains(&tex.id) {
+        if Rc::strong_count(&tex) != 2 || self.owned_textures.remove(&tex.id).is_none() {
             return;
         }
-        if Rc::strong_count(&tex) > 1 {
+        let Some(mut tex) = Rc::into_inner(tex) else {
             return;
-        }
+        };
+        tex.id = self.order.remove(&tex.id).unwrap_or(tex.id);
+        self.recycle(tex);
+    }
+
+    fn recycle(&mut self, tex: TexRef) {
         let bytes = tex.bytes();
-        if bytes > POOL_MAX_BYTES || bytes > POOL_MAX_TEXTURE_BYTES {
+        if self.pooled_bytes + bytes > POOL_MAX_BYTES || bytes > POOL_MAX_TEXTURE_BYTES {
+            self.dropped_pooled += 1;
             return;
         }
         let entry = self.pool.entry((tex.width, tex.height)).or_default();
         if entry.len() >= POOL_PER_SIZE {
+            self.retire(tex);
             return;
         }
         entry.push(tex);
         self.pooled_bytes += bytes;
         self.stats.released += 1;
-    }
-
-    fn trim_pool(&mut self) {
-        while self.pooled_bytes > POOL_MAX_BYTES {
-            let key = match self.pool.keys().next().copied() {
-                Some(key) => key,
-                None => break,
-            };
-            let mut empty = false;
-            if let Some(list) = self.pool.get_mut(&key) {
-                match list.pop() {
-                    Some(tex) => {
-                        self.pooled_bytes = self.pooled_bytes.saturating_sub(tex.bytes());
-                        self.dropped_pooled += 1;
-                    }
-                    None => empty = true,
-                }
-            }
-            if empty {
-                self.pool.remove(&key);
-            }
-        }
-        self.pool.retain(|_, list| !list.is_empty());
     }
 
     fn drop_pool(&mut self) {
@@ -737,6 +829,8 @@ impl LayerSurfaces {
             .map(|list| list.len() as u64)
             .sum::<u64>();
         self.pool.clear();
+        self.spare.clear();
+        self.spare_bytes = 0;
         self.pooled_bytes = 0;
     }
 
@@ -766,7 +860,7 @@ impl LayerSurfaces {
     }
 
     pub fn total_bytes(&self) -> usize {
-        self.live_bytes() + self.pooled_bytes
+        self.live_bytes() + self.pooled_bytes + self.spare_bytes
     }
 
     /// 池丢弃计数(预算/容量上限生效的痕迹;退出摘要可见)。
@@ -780,6 +874,8 @@ impl LayerSurfaces {
         self.layers.clear();
         self.content_trim.clear();
         self.owned_textures.clear();
+        self.order.clear();
+        self.recycled.clear();
         self.drop_pool();
         removed
     }
@@ -862,4 +958,120 @@ impl DerefMut for Contents {
 fn fnv_mix(hash: &mut u64, value: u64) {
     *hash ^= value;
     *hash = hash.wrapping_mul(0x100_0000_01b3);
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::device::DeviceOptions;
+
+    #[test]
+    fn same_storage_new_identity_after_last_alias() {
+        let ctx = GpuContext::new(&DeviceOptions::default()).expect("wgpu adapter");
+        let mut s = LayerSurfaces::new();
+        s.begin_frame(1);
+        let a = s.acquire(&ctx, 32, 16, "paint surface").unwrap();
+        let id = a.id;
+        let alias = a.clone();
+        s.release(a);
+        s.begin_frame(2);
+        let b = s.acquire(&ctx, 32, 16, "merge surface").unwrap();
+        assert_ne!(b.texture, alias.texture);
+        let physical = alias.texture.clone();
+        drop(alias);
+        s.begin_frame(3);
+        let c = s.acquire(&ctx, 32, 16, "blur vertical").unwrap();
+        assert_eq!(physical, c.texture);
+        assert_ne!(id, c.id);
+        let next = c.id;
+        s.release(c);
+        s.begin_frame(4);
+        let d = s.acquire(&ctx, 32, 16, "paint surface").unwrap();
+        assert_eq!(physical, d.texture);
+        assert_ne!(next, d.id);
+        drop((b, d));
+        s.reset();
+        assert_eq!(s.total_bytes(), 0);
+    }
+
+    #[test]
+    fn repeated_merge_blur_paint_has_bounded_allocations() {
+        let ctx = GpuContext::new(&DeviceOptions::default()).expect("wgpu adapter");
+        let mut s = LayerSurfaces::new();
+        let mut created = 0;
+        let mut ids = BTreeSet::new();
+        for frame in 1..=9000 {
+            s.begin_frame(frame);
+            let mut outputs = Vec::new();
+            for (w, h, label) in [
+                (80, 48, "merge surface"),
+                (80, 48, "merge surface"),
+                (24, 12, "blur horizontal"),
+                (24, 12, "blur vertical"),
+                (80, 48, "paint surface"),
+            ] {
+                let tex = s.acquire(&ctx, w, h, label).unwrap();
+                assert!(ids.insert(tex.id));
+                outputs.push(tex);
+            }
+            created += s.stats().created;
+            for tex in outputs {
+                s.release(tex);
+            }
+        }
+        assert_eq!(created, 5);
+    }
+
+    #[test]
+    fn pass_reuse_respects_aliases_and_rejects_foreign_textures() {
+        let ctx = GpuContext::new(&DeviceOptions::default()).expect("wgpu adapter");
+        let mut s = LayerSurfaces::new();
+        let mut other = LayerSurfaces::new();
+        let mut keep = BTreeMap::new();
+        let foreign = other.acquire(&ctx, 8, 8, "other").unwrap();
+        let foreign_id = foreign.id;
+        keep.insert(foreign_id, foreign);
+        let first = s.acquire(&ctx, 8, 8, "merge surface").unwrap();
+        let pin = first.clone();
+        let id = first.id;
+        keep.insert(id, first);
+        for _ in 0..POOL_PER_SIZE {
+            let temp = s.acquire(&ctx, 8, 8, "merge surface").unwrap();
+            keep.insert(temp.id, temp);
+        }
+        let next = s
+            .acquire_pass(&ctx, 8, 8, "paint surface", &mut keep)
+            .unwrap();
+        assert_ne!(pin.texture, next.texture);
+        assert_eq!(s.stats().created, 2 + POOL_PER_SIZE as u64);
+        drop(pin);
+        let third = s
+            .acquire_pass(&ctx, 8, 8, "blur vertical", &mut keep)
+            .unwrap();
+        assert_ne!(id, third.id);
+        assert_eq!(s.stats().created, 2 + POOL_PER_SIZE as u64);
+        assert_eq!(keep.len(), 1 + POOL_PER_SIZE);
+        assert!(keep.contains_key(&foreign_id));
+    }
+
+    #[test]
+    fn new_ids_do_not_reverse_pool_retirement_order() {
+        let ctx = GpuContext::new(&DeviceOptions::default()).expect("wgpu adapter");
+        let mut s = LayerSurfaces::new();
+        let a = s.acquire(&ctx, 12, 12, "paint surface").unwrap();
+        let b = s.acquire(&ctx, 12, 12, "merge surface").unwrap();
+        let first = a.id;
+        let second = b.id;
+        s.release(a);
+        s.release(b);
+        let x = s.acquire(&ctx, 12, 12, "paint surface").unwrap();
+        let y = s.acquire(&ctx, 12, 12, "merge surface").unwrap();
+        assert!(x.id < y.id);
+        assert_eq!(s.release_order(x.id), second);
+        assert_eq!(s.release_order(y.id), first);
+        assert!(s.release_order(x.id) > s.release_order(y.id));
+        assert!(!s.recycled_this_frame(x.id));
+        s.reset();
+        assert_eq!(s.release_order(x.id), x.id);
+    }
 }

@@ -1234,6 +1234,29 @@ impl Engine {
         self.opts.render = enabled;
     }
 
+    /// fast4 redraw 实验: 当前策略(0 off, 1 classify, 2 host, 3 reuse)。
+    pub fn redraw_mode(&self) -> u8 {
+        match &self.renderer {
+            Renderer::Wgpu { renderer, .. } => renderer.redraw_mode(),
+            Renderer::Soft(_) => 0,
+        }
+    }
+
+    /// fast4 redraw: 上一帧的屏幕计划是否与前一帧等价(可复用)。
+    pub fn redraw_reuse(&self) -> bool {
+        match &self.renderer {
+            Renderer::Wgpu { renderer, .. } => renderer.redraw_reuse(),
+            Renderer::Soft(_) => false,
+        }
+    }
+
+    /// fast4 redraw: 宿主收到输入/暴露/尺寸/焦点等事件时调用;下一帧强制 Full。
+    pub fn redraw_force_full(&mut self) {
+        if let Renderer::Wgpu { renderer, .. } = &mut self.renderer {
+            renderer.force_full_redraw();
+        }
+    }
+
     pub fn new(mut project: Project, mut opts: EngineOptions) -> CliResult<Self> {
         let boot_started = Instant::now();
         // 翻译模式默认打开系统字体缺字回退:CP932 隧道码解出的汉字不一定
@@ -2499,7 +2522,16 @@ pub(crate) fn emote_external_maps(
             _ => None,
         };
         let tick_ms = tick_started.elapsed().as_secs_f64() * 1000.0;
-        if self.opts.tuning.tick_split && tick_ms >= 8.0 {
+        // Diagnostic-only override for fast hosts (WSL/desktop PCs) where a
+        // steady frame can be < 8 ms even though the stage split is still what
+        // we want to inspect. Default remains 8.0 ms, so production logging is
+        // unchanged. Invalid/negative values fall back to the default.
+        let tick_split_min_ms = std::env::var("YURIS_TICK_SPLIT_MIN_MS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .unwrap_or(8.0);
+        if self.opts.tuning.tick_split && tick_ms >= tick_split_min_ms {
             log::warn!(
                 target: "yu-kernel",
                 "[ticksplit] frame={} total={:.1}ms vm={:.1} preload={:.1} movie={:.1} text={:.1} build={:.1} cmds={}",
@@ -3743,6 +3775,11 @@ pub(crate) fn emote_external_maps(
             .unwrap_or_default()
     }
 
+    /// fast4 P0: whole-function native summary (None when switches are off).
+    pub fn native_summary(&self) -> Option<String> {
+        self.vm.as_ref().and_then(|vm| vm.native_summary())
+    }
+
     /// `VARACT` 分支取证计数(见 `Vm::varact_stats`)。
     pub fn varact_stats(&self) -> [u64; 6] {
         self.vm
@@ -4040,6 +4077,20 @@ pub(crate) fn emote_external_maps(
                 Some((id, w, h, texture))
             }
             Renderer::Soft(_) => None,
+        }
+    }
+
+    /// Capture the current GPU frame for a streaming host. Unlike a screenshot
+    /// this does not update last_surface, which belongs to the engine thread.
+    pub fn stage_screen(
+        &mut self,
+        transfer: yu_backend_wgpu::readback::ScreenTransfer,
+    ) -> CliResult<yu_backend_wgpu::readback::MappedScreen> {
+        match &mut self.renderer {
+            Renderer::Wgpu { renderer, .. } => renderer
+                .stage_screen(transfer)
+                .map_err(|d| Failure::runtime(format!("stage screen: {d}"))),
+            Renderer::Soft(_) => Err(Failure::runtime("screen staging requires WGPU")),
         }
     }
 

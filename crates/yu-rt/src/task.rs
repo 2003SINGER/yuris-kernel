@@ -261,6 +261,32 @@ pub trait TaskExecutor {
     fn end_logical_frame(&mut self, _frame: u64) {}
     /// 泵一条命令。`task.pc` 由执行器在返回前同步。
     fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String>;
+
+    /// 连跑本任务最多 `max_steps` 条命令,避免每条命令一次 trait-object 往返
+    /// 和一次 `drain_effects()`。默认实现保持历史上「一次只跑一条」的行为。
+    ///
+    /// 约定:
+    /// - 返回 `Batch { outcome, continue_steps }`;`continue_steps` 是本批
+    ///   实际返回 `Continue` 的命令数(含最后一条产生挂起副作用的 Continue)。
+    /// - 遇到非 `Continue`(Yield/TextYield/Finish/ExitProgram/Err)立即返回;
+    /// - 一条命令之后若执行器有挂起的调度副作用(`pending_effects` 非空),
+    ///   也立即返回,由外层 `pump_node` 处理副作用后再决定是否继续。
+    /// - 批不会改变任务的让出点/公平性:它只合并同一任务连续 `Continue` 的泵调用。
+    fn pump_commands(&mut self, task: &mut TaskNode, max_steps: usize) -> PumpBatch {
+        let _ = max_steps;
+        let out = self.step_command(task);
+        let continue_steps = usize::from(matches!(&out, Ok(StepOutcome::Continue)));
+        PumpBatch {
+            outcome: out,
+            continue_steps,
+        }
+    }
+
+    /// 是否启用 `pump_commands` 批处理。默认 false -> `pump_node` 完全走
+    /// 历史逐条路径,不付出任何包装开销;执行器按开关(如 `YURIS_PUMP`)返回。
+    fn pump_commands_enabled(&self) -> bool {
+        false
+    }
     /// 同步本步可见的任务链投影(`TASKINFO` 的数据源)。
     /// 调用方把**拥有权**交给执行器(直接接管,不再复制一遍)。
     fn sync_task_view(&mut self, _view: Vec<TaskView>) {}
@@ -609,6 +635,16 @@ fn view_of(nodes: &[TaskNode], pending: &[TaskNode]) -> Vec<TaskView> {
         .collect()
 }
 
+/// `TaskExecutor::pump_commands` 的返回:本批结果与已执行的 Continue 数。
+pub struct PumpBatch {
+    pub outcome: Result<StepOutcome, String>,
+    pub continue_steps: usize,
+}
+
+/// 无显式 pump cap 时,单次 inner batch 的命令数上限。外层 `pump_node`
+/// 在批返回后继续循环,所以这里只是限制单次调用长度,不改变让出语义。
+const PUMP_BATCH_STEPS: usize = 64;
+
 /// 一帧泵的共享上下文(避免 `pump_node` 参数爆炸)。
 struct PumpCtx {
     cap: Option<usize>,
@@ -658,7 +694,21 @@ fn pump_node(
                 index
             }
         };
-        let out = exec.step_command(&mut nodes[cur]);
+        // 连续 `Continue` 尽量在 VM 内一次泵完;有调度副作用/让出/结束时
+        // 立即返回本批,由下面继续走原有的副作用/结局处理。
+        // 关闭批处理时走原 `step_command` 路径,不付出批包装开销。
+        let batching = exec.pump_commands_enabled();
+        let out = if batching {
+            let max_steps = match cap {
+                Some(cap) => cap.saturating_sub(pumped).max(1),
+                None => PUMP_BATCH_STEPS,
+            };
+            let batch = exec.pump_commands(&mut nodes[cur], max_steps);
+            pumped += batch.continue_steps;
+            batch.outcome
+        } else {
+            exec.step_command(&mut nodes[cur])
+        };
         let mut chain_changed = false;
         for effect in exec.drain_effects() {
             match effect {
@@ -736,10 +786,17 @@ fn pump_node(
             Ok(StepOutcome::Continue) => {
                 // 链变化时当前节点可能已被副作用摘掉;旧实现在计数前会
                 // 重定位失败即 break,这里保持一致(不把这条算进 pumped)。
+                // `pumped` 已经加上本批 `continue_steps`;这条产生副作用并
+                // 摘掉当前节点的 Continue 要扣回。非批处理路径沿用旧计数。
                 if chain_changed && nodes.iter().position(|n| n.seq == seq).is_none() {
+                    if batching {
+                        pumped = pumped.saturating_sub(1);
+                    }
                     break;
                 }
-                pumped += 1;
+                if !batching {
+                    pumped += 1;
+                }
             }
             Ok(StepOutcome::Yield | StepOutcome::TextYield) => {
                 let Some(cur) = node_now(nodes) else {

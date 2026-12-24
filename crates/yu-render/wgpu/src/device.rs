@@ -286,6 +286,73 @@ impl GpuContext {
             })?
         };
 
+        Self::from_instance_and_adapter(instance, adapter, options)
+    }
+
+    /// 先创建窗口 surface，再请求与之兼容的 adapter/device，并返回同一份 surface。
+    ///
+    /// Wayland + Vulkan 下必须先有 `wl_surface` 再 `request_adapter(compatible_surface)`，
+    /// 且上屏层必须复用这里返回的 `Surface`（避免对同一 `wl_surface` 二次创建）。
+    pub fn new_with_surface<W>(
+        window: W,
+        options: &DeviceOptions,
+    ) -> Result<(Self, wgpu::Surface<'static>), Diag>
+    where
+        W: Into<wgpu::SurfaceTarget<'static>>,
+    {
+        let backends = options.backends.unwrap_or(wgpu::Backends::PRIMARY);
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        if let Some(display) = options.display {
+            descriptor = descriptor.with_display_handle(Box::new(display));
+        }
+        let instance = wgpu::Instance::new(descriptor);
+        let surface = instance.create_surface(window).map_err(|err| {
+            Diag::fatal(code::TARGET, Boundary::Platform)
+                .with_detail(format!("create_surface 失败: {err}"))
+        })?;
+        let adapter = if let Some(wanted) = options.adapter_name.as_deref() {
+            let needle = wanted.to_ascii_lowercase();
+            let candidates: Vec<wgpu::Adapter> =
+                pollster::block_on(instance.enumerate_adapters(backends))
+                    .into_iter()
+                .filter(|a| a.get_info().name.to_ascii_lowercase().contains(&needle))
+                .collect();
+            let compatible = candidates
+                .iter()
+                .find(|a| !surface.get_capabilities(a).formats.is_empty())
+                .cloned();
+            compatible
+                .or_else(|| candidates.into_iter().next())
+                .ok_or_else(|| {
+                    Diag::fatal(code::ADAPTER_UNAVAILABLE, Boundary::Platform).with_detail(format!(
+                        "没有名称包含 `{wanted}` 的兼容适配器(backends={})",
+                        backends_name(backends)
+                    ))
+                })?
+        } else {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: options.power_preference,
+                force_fallback_adapter: options.force_fallback_adapter,
+                compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
+            }))
+            .map_err(|err| {
+                Diag::fatal(code::ADAPTER_UNAVAILABLE, Boundary::Platform).with_detail(format!(
+                    "request_adapter(surface) 失败(backends={}): {err}",
+                    backends_name(backends)
+                ))
+            })?
+        };
+        let ctx = Self::from_instance_and_adapter(instance, adapter, options)?;
+        Ok((ctx, surface))
+    }
+
+    fn from_instance_and_adapter(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        options: &DeviceOptions,
+    ) -> Result<Self, Diag> {
         let info = adapter.get_info();
         let adapter_info = AdapterSummary::from_info(&info);
 

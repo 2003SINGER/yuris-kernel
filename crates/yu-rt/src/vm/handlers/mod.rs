@@ -584,9 +584,9 @@ impl Vm {
         // #38:域命令的 `DomainCall` 与 `Command` 事件用的是**同一批**窗口
         // 求值结果;两次事件之间没有状态变化,因此这里只求值一次:Command
         // 拿一份副本,`DomainCall` 复用原件(旧实现整条命令求值两遍)。
-        let reuse_for_domain = self.domain_uses_generic_args(kind, cmd);
         let mut domain_args: Option<Vec<ArgValue>> = None;
         if self.record_events {
+            let reuse_for_domain = self.domain_uses_generic_args(kind, cmd);
             let args = self.eval_arg_windows(st, cmd);
             let for_command = if reuse_for_domain {
                 domain_args = Some(args.clone());

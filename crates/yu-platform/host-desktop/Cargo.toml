@@ -17,6 +17,7 @@ egui-wgpu = "0.37"
 egui-winit = "0.37"
 log = "0.4"
 pollster = "0.4"
+sha2 = "0.10"
 wgpu = "30.0.1"
 winit = "0.30"
 yu-backend-soft = { path = "../../yu-render/soft" }

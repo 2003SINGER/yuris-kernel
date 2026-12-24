@@ -352,6 +352,368 @@ pub struct WgpuRenderer {
     /// 宿主运行参数(GPU 文本/管线预热/诊断开关;经
     /// `EngineOptions.tuning` 注入,不再读进程环境变量)。
     tuning: yu_render_core::RenderTuning,
+    /// fast4 redraw 实验(`YURIS_REDRAW=off|classify|host|reuse`;默认 off)。
+    redraw: RedrawState,
+}
+
+/// fast4 redraw 实验状态。默认 mode=0 时完全不参与判定/绘制。
+#[derive(Default)]
+struct RedrawState {
+    /// 0=off, 1=classify(只记录), 2=host(跳宿主 present), 3=reuse(引擎也跳末屏/快照)。
+    mode: u8,
+    prev_sig: Option<u64>,
+    last_reuse: bool,
+    /// 宿主事件/输入要求下一帧强制 Full(由 host 调 `force_full_redraw`)。
+    forced: bool,
+    frames: u64,
+    reuse_frames: u64,
+    full_frames: u64,
+    /// 上一帧的逐 draw 结构快照(IconOnly 旁路候选统计;不改变绘制)。
+    prev_screen: Option<RedrawShape>,
+    /// `YURIS_DIRTY=replay`：对安全 icon 候选做最小脏矩形 overlay
+    /// (只重画 screen pass 的相交/全部 draw，保留 SCREEN 其余像素)。
+    dirty_replay: bool,
+}
+
+fn redraw_mode_from_env() -> u8 {
+    match std::env::var("YURIS_REDRAW")
+        .ok()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "classify" => 1,
+        "host" => 2,
+        "reuse" => 3,
+        _ => 0,
+    }
+}
+
+fn dirty_replay_from_env() -> bool {
+    matches!(
+        std::env::var("YURIS_DIRTY")
+            .ok()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "replay" | "1" | "on" | "true" | "yes"
+    )
+}
+
+fn redraw_fnv(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn redraw_debug_hash<T: std::fmt::Debug>(v: &T) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in format!("{v:?}").bytes() {
+        redraw_fnv(&mut h, u64::from(b));
+    }
+    h
+}
+
+/// IconOnly 旁路候选: 一个屏幕 pass 的逐 draw 描述符快照(只统计,不改绘制)。
+/// 不读像素、不写死坐标/资源名; 全部从 plan 的 draw 结构推导。
+#[derive(Clone)]
+struct RedrawShape {
+    viewport: (u32, u32),
+    clear: [u64; 4],
+    draws: Vec<RedrawDrawShape>,
+}
+
+#[derive(Clone)]
+struct RedrawDrawShape {
+    /// draw 控制字段(kind/texture_id/filter/blend) + 该 draw 6 个顶点位模式的 FNV。
+    sig: u64,
+    /// 该 draw 6 个顶点在屏幕坐标的包围盒 `(x0,y0,x1,y1)`。
+    bbox: (f32, f32, f32, f32),
+    /// 6 个顶点的最大 alpha（0..1）。alpha=0 的 draw 在 Normal/Add 下是严格
+    /// no-op（j=134=CGS999 alpha0 全屏快照的 bbox 假阳性已由 story-wait dump
+    /// 确认），上层相交判定可安全忽略；仅用于分类，不改变绘制。
+    alpha: f32,
+    /// alpha=0 且 blend 为 Normal/Add：严格像素 no-op（其他 blend 保守当可见）。
+    alpha_zero_noop: bool,
+}
+
+fn redraw_screen_shape(plan: &passes::FramePlan, frame: &CompositorFrame) -> Option<RedrawShape> {
+    if !plan.text_jobs.is_empty() {
+        return None;
+    }
+    let mut out: Option<RedrawShape> = None;
+    for pass in &plan.passes {
+        if pass.target != Some(passes::PlannedTarget::Screen) {
+            continue;
+        }
+        if out.is_some() {
+            return None;
+        }
+        if !pass.blits.is_empty()
+            || !pass.paints.is_empty()
+            || !pass.clear_targets.is_empty()
+            || !pass.clear_colors.is_empty()
+        {
+            return None;
+        }
+        let mut draws = Vec::with_capacity(pass.draws.len());
+        for (i, d) in pass.draws.iter().enumerate() {
+            let kind_tag = match &d.kind {
+                passes::DrawKind::Quad => 1u64,
+                passes::DrawKind::GroupQuad => 2u64,
+                _ => return None,
+            };
+            if d.texture_id & EXTERNAL_TEXTURE_BASE != 0 {
+                return None;
+            }
+            let v0 = pass.first_vertex as usize + i * 6;
+            if v0 + 6 > plan.vertices.len() {
+                return None;
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            redraw_fnv(&mut h, kind_tag);
+            redraw_fnv(&mut h, d.texture_id);
+            redraw_fnv(&mut h, d.filter as u64);
+            redraw_fnv(&mut h, redraw_debug_hash(&d.blend));
+            let mut alpha_max = 0.0f32;
+            let (mut x0, mut y0, mut x1, mut y1) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for v in &plan.vertices[v0..v0 + 6] {
+                redraw_fnv(&mut h, u64::from(v.position[0].to_bits()));
+                redraw_fnv(&mut h, u64::from(v.position[1].to_bits()));
+                redraw_fnv(&mut h, u64::from(v.uv[0].to_bits()));
+                redraw_fnv(&mut h, u64::from(v.uv[1].to_bits()));
+                redraw_fnv(&mut h, u64::from(v.alpha.to_bits()));
+                alpha_max = alpha_max.max(v.alpha);
+                x0 = x0.min(v.position[0]);
+                x1 = x1.max(v.position[0]);
+                y0 = y0.min(v.position[1]);
+                y1 = y1.max(v.position[1]);
+            }
+            draws.push(RedrawDrawShape {
+                sig: h,
+                bbox: (x0, y0, x1, y1),
+                alpha: alpha_max,
+                alpha_zero_noop: alpha_max <= 0.0
+                    && matches!(d.blend, BlendMode::Normal | BlendMode::Add),
+            });
+        }
+        out = Some(RedrawShape {
+            viewport: (frame.viewport.width, frame.viewport.height),
+            clear: [
+                pass.clear.r.to_bits(),
+                pass.clear.g.to_bits(),
+                pass.clear.b.to_bits(),
+                pass.clear.a.to_bits(),
+            ],
+            draws,
+        });
+    }
+    out
+}
+
+fn redraw_rect_intersects(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 < b.2 - 0.01 && b.0 < a.2 - 0.01 && a.1 < b.3 - 0.01 && b.1 < a.3 - 0.01
+}
+
+/// IconOnly 旁路判定: 相对上一屏, 是否恰有一个小的 draw 描述符变了, 且:
+/// - 同 viewport/clear、draw 数量相同;
+/// - 该 draw bbox 完整在 viewport 内, 宽/高 <=128 且面积 <=16384px²;
+/// - 该 draw 之后没有任何 draw 的 bbox 与旧/新 bbox 相交(上层遮挡→Err)。
+/// 返回 Ok(bbox) 仅为候选; 本版本不改绘制(D 未启用, 仍走 Full)。
+fn redraw_icon_candidate(
+    prev: &RedrawShape,
+    cur: &RedrawShape,
+) -> (Option<(f32, f32, f32, f32)>, &'static str, String) {
+    if prev.viewport != cur.viewport || prev.clear != cur.clear {
+        return (
+            None,
+            "icon_viewport",
+            format!("vp={:?}->{:?}", prev.viewport, cur.viewport),
+        );
+    }
+    if prev.draws.len() != cur.draws.len() {
+        return (
+            None,
+            "icon_drawcount",
+            format!("n={}->{}", prev.draws.len(), cur.draws.len()),
+        );
+    }
+    let mut diffs: Vec<usize> = Vec::new();
+    for i in 0..cur.draws.len() {
+        if prev.draws[i].sig != cur.draws[i].sig {
+            diffs.push(i);
+        }
+    }
+    if diffs.is_empty() {
+        return (None, "icon_multi", "diffs=[]".to_string());
+    }
+    let (w, h) = (cur.viewport.0 as f32, cur.viewport.1 as f32);
+    // Vertex.position 是 NDC(-1..1, y 向下为 bottom); 转成屏幕像素包围盒。
+    let to_px = |q: (f32, f32, f32, f32)| {
+        let xa = (q.0 + 1.0) * 0.5 * w;
+        let xb = (q.2 + 1.0) * 0.5 * w;
+        let ya = (1.0 - q.3) * 0.5 * h;
+        let yb = (1.0 - q.1) * 0.5 * h;
+        (xa.min(xb), ya.min(yb), xa.max(xb), ya.max(yb))
+    };
+    // General small multi-draw dirty union: all changed draws' old+new pixel
+    // bboxes.  Replay (scissored screen pass with load=true) redraws every
+    // screen draw in order inside this union, so visible upper layers are
+    // redrawn too; no upper-overlap rejection is needed for replay.  Keep the
+    // old single-draw reason name for stats/back-compat, add small_multi_draw.
+    let mut ux0 = f32::INFINITY;
+    let mut uy0 = f32::INFINITY;
+    let mut ux1 = f32::NEG_INFINITY;
+    let mut uy1 = f32::NEG_INFINITY;
+    let mut ox0 = f32::INFINITY;
+    let mut oy0 = f32::INFINITY;
+    let mut ox1 = f32::NEG_INFINITY;
+    let mut oy1 = f32::NEG_INFINITY;
+    for &i in &diffs {
+        let pb = to_px(cur.draws[i].bbox);
+        let pob = to_px(prev.draws[i].bbox);
+        if !(pb.0 >= -0.01
+            && pb.1 >= -0.01
+            && pb.2 <= w + 0.01
+            && pb.3 <= h + 0.01
+            && pob.0 >= -0.01
+            && pob.1 >= -0.01
+            && pob.2 <= w + 0.01
+            && pob.3 <= h + 0.01)
+        {
+            return (
+                None,
+                "icon_clip",
+                format!("diffs={} first={} clip", diffs.len(), i),
+            );
+        }
+        ux0 = ux0.min(pb.0).min(pob.0);
+        uy0 = uy0.min(pb.1).min(pob.1);
+        ux1 = ux1.max(pb.2).max(pob.2);
+        uy1 = uy1.max(pb.3).max(pob.3);
+        ox0 = ox0.min(pob.0);
+        oy0 = oy0.min(pob.1);
+        ox1 = ox1.max(pob.2);
+        oy1 = oy1.max(pob.3);
+    }
+    let diag = format!(
+        "n={} diffs={} old_px={:.1},{:.1},{:.1},{:.1} new_px={:.1},{:.1},{:.1},{:.1}",
+        cur.draws.len(),
+        diffs.len(),
+        ox0,
+        oy0,
+        ox1,
+        oy1,
+        ux0,
+        uy0,
+        ux1,
+        uy1
+    );
+    let (bw, bh) = (ux1 - ux0, uy1 - uy0);
+    if !(bw > 0.0 && bh > 0.0 && bw <= 128.0 && bh <= 128.0 && bw * bh <= 16384.0) {
+        return (None, "icon_too_big", diag);
+    }
+    // If a visible upper draw also intersects the union, replay still redraws
+    // it correctly in order (all screen draws are replayed inside scissor);
+    // record it only for diagnostics.
+    let mut visible_overlap: Vec<usize> = Vec::new();
+    if let Some(&first) = diffs.first() {
+        for j in (first + 1)..cur.draws.len() {
+            let d = &cur.draws[j];
+            if d.alpha_zero_noop {
+                continue;
+            }
+            let r = to_px(d.bbox);
+            if redraw_rect_intersects(r, (0.0, 0.0, w, h))
+                && redraw_rect_intersects(r, (ux0, uy0, ux1, uy1))
+            {
+                visible_overlap.push(j);
+            }
+        }
+    }
+    let why = if diffs.len() == 1 {
+        "single_small_draw"
+    } else {
+        "small_multi_draw"
+    };
+    let diag = if visible_overlap.is_empty() {
+        diag
+    } else {
+        format!("{diag} overlap_j={visible_overlap:?}")
+    };
+    (Some((ux0, uy0, ux1, uy1)), why, diag)
+}
+
+/// 结构化“最终屏幕计划”签名(不读像素、不做读回、不用稀疏 fingerprint)。
+///
+/// 覆盖: viewport、屏幕 pass 的 clear/load/first_vertex、每条 draw 的 kind
+/// (只允许 Quad/GroupQuad;Transition/Aux/未知 → Full)、texture_id、filter、
+/// blend、以及该 pass 引用的全部顶点(position/uv/alpha 的位模式)。
+/// 返回 Err(reason) 表示保守 Full(时间型/外部/多屏幕 pass 等)。
+fn redraw_signature(plan: &passes::FramePlan, frame: &CompositorFrame) -> Result<u64, &'static str> {
+    if !plan.text_jobs.is_empty() {
+        return Err("text_jobs");
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    redraw_fnv(&mut h, u64::from(frame.viewport.width));
+    redraw_fnv(&mut h, u64::from(frame.viewport.height));
+    let mut screen_passes = 0u32;
+    for pass in &plan.passes {
+        if pass.target != Some(passes::PlannedTarget::Screen) {
+            continue;
+        }
+        screen_passes += 1;
+        if !pass.blits.is_empty() {
+            return Err("screen_blits");
+        }
+        if !pass.paints.is_empty() {
+            return Err("screen_paints");
+        }
+        if !pass.clear_targets.is_empty() || !pass.clear_colors.is_empty() {
+            return Err("screen_clears");
+        }
+        redraw_fnv(&mut h, u64::from(pass.first_vertex));
+        redraw_fnv(&mut h, pass.draws.len() as u64);
+        redraw_fnv(&mut h, if pass.load { 1 } else { 0 });
+        for c in [pass.clear.r, pass.clear.g, pass.clear.b, pass.clear.a] {
+            redraw_fnv(&mut h, u64::from(c.to_bits()));
+        }
+        for d in &pass.draws {
+            match &d.kind {
+                passes::DrawKind::Quad => redraw_fnv(&mut h, 1),
+                passes::DrawKind::GroupQuad => redraw_fnv(&mut h, 2),
+                _ => return Err("time_draw"),
+            }
+            if d.texture_id & EXTERNAL_TEXTURE_BASE != 0 {
+                return Err("external_texture");
+            }
+            redraw_fnv(&mut h, d.texture_id);
+            redraw_fnv(&mut h, d.filter as u64);
+            redraw_fnv(&mut h, redraw_debug_hash(&d.blend));
+        }
+        let v0 = pass.first_vertex as usize;
+        let n = pass.draws.len() * 6;
+        if v0.saturating_add(n) > plan.vertices.len() {
+            return Err("vertex_range");
+        }
+        for v in &plan.vertices[v0..v0 + n] {
+            redraw_fnv(&mut h, u64::from(v.position[0].to_bits()));
+            redraw_fnv(&mut h, u64::from(v.position[1].to_bits()));
+            redraw_fnv(&mut h, u64::from(v.uv[0].to_bits()));
+            redraw_fnv(&mut h, u64::from(v.uv[1].to_bits()));
+            redraw_fnv(&mut h, u64::from(v.alpha.to_bits()));
+        }
+    }
+    if screen_passes != 1 {
+        return Err("screen_pass_count");
+    }
+    Ok(h)
 }
 
 impl WgpuRenderer {
@@ -552,6 +914,11 @@ impl WgpuRenderer {
             last_phases: yu_render_core::RenderPhases::default(),
             force_bilinear_scale: tuning.bilinear_scale,
             tuning,
+            redraw: RedrawState {
+                mode: redraw_mode_from_env(),
+                dirty_replay: dirty_replay_from_env(),
+                ..RedrawState::default()
+            },
         })
     }
 
@@ -688,6 +1055,23 @@ impl WgpuRenderer {
         self.total_draw_calls
     }
 
+    /// fast4 redraw: 当前策略(0 off,1 classify,2 host,3 reuse)。
+    pub fn redraw_mode(&self) -> u8 {
+        self.redraw.mode
+    }
+
+    /// 上一帧是否被判定为“可复用/未变化”(仅 mode!=0 时有意义)。
+    pub fn redraw_reuse(&self) -> bool {
+        self.redraw.last_reuse
+    }
+
+    /// 宿主有输入/暴露/尺寸/焦点等事件时调用:下一帧强制 Full。
+    pub fn force_full_redraw(&mut self) {
+        if self.redraw.mode != 0 {
+            self.redraw.forced = true;
+        }
+    }
+
     /// 执行一帧并读回 `frame.viewport` 尺寸的 RGBA8。
     pub fn render_frame(&mut self, frame: &CompositorFrame) -> Result<WgpuRenderOutput, Diag> {
         self.render_inner(frame, None, false, None)
@@ -806,8 +1190,7 @@ impl WgpuRenderer {
         Some(surface)
     }
 
-    /// 同步读回**当前**屏幕纹理(`--shot` 末帧精确像素;低频)。
-    pub fn read_screen_now(&mut self) -> Result<Surface, Diag> {
+    fn screen_read_source(&self) -> Result<(u32, u32, wgpu::Texture, wgpu::CommandEncoder), Diag> {
         let (width, height, texture) = {
             let target = self.targets.screen().ok_or_else(|| {
                 Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
@@ -821,6 +1204,21 @@ impl WgpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("yu-backend-wgpu read screen now"),
             });
+        Ok((width, height, texture, encoder))
+    }
+
+    /// Stage one current frame for CPU transport without touching screenshot state.
+    pub fn stage_screen(
+        &mut self,
+        transfer: readback::ScreenTransfer,
+    ) -> Result<readback::MappedScreen, Diag> {
+        let (width, height, texture, encoder) = self.screen_read_source()?;
+        transfer.stage(&self.ctx, &texture, width, height, encoder)
+    }
+
+    /// 同步读回**当前**屏幕纹理(`--shot` 末帧精确像素;低频)。
+    pub fn read_screen_now(&mut self) -> Result<Surface, Diag> {
+        let (width, height, texture, encoder) = self.screen_read_source()?;
         let mut surface = self
             .readback
             .read_now(&self.ctx, &texture, width, height, encoder)?;
@@ -993,7 +1391,7 @@ impl WgpuRenderer {
         let bytes_before = self.gpu_textures.total_upload_bytes;
         let asset_before = self.gpu_textures.asset_upload_bytes;
 
-        let (plan, report, mut phases) = plan::plan(
+        let (mut plan, report, mut phases) = plan::plan(
             &self.ctx,
             frame,
             &mut self.textures,
@@ -1013,6 +1411,209 @@ impl WgpuRenderer {
             externals,
         )?;
         let t_plan = started.elapsed();
+
+        // ---- fast4 redraw: 结构化屏幕计划签名 + Reuse/Full 分类(默认 off) ----
+        let redraw_mode = self.redraw.mode;
+        let mut redraw_engine_skip = false;
+        let mut icon_replay_rect: Option<(u32, u32, u32, u32)> = None;
+        if redraw_mode != 0 {
+            let t_sig = std::time::Instant::now();
+            let forced = self.redraw.forced;
+            self.redraw.forced = false;
+            let uploads_now = self.gpu_textures.total_uploads - uploads_before;
+            let mut sig_opt: Option<u64> = None;
+            let cur_shape = redraw_screen_shape(&plan, frame);
+            let mut icon_bbox: Option<(f32, f32, f32, f32)> = None;
+            let mut icon_diag = String::new();
+            let mut reason: &'static str = "reuse";
+            if forced {
+                reason = "host_forced";
+            } else if uploads_now > 0 {
+                reason = "upload";
+            } else if phases.surface_passes > 0 {
+                reason = "surface_passes";
+            } else if phases.blits > 0 {
+                reason = "blits";
+            } else if phases.materialized > 0 {
+                reason = "materialized";
+            } else if phases.text_gpu_draws > 0 {
+                reason = "text_gpu_draws";
+            } else if phases.text_gpu_fallback > 0 {
+                reason = "text_gpu_fallback";
+            } else if phases.cpu_fallbacks > 0 {
+                reason = "cpu_fallbacks";
+            } else if self.frame_copy_bytes > 0 || self.frame_copy_count > 0 {
+                reason = "copy";
+            } else if externals.is_some_and(|e| !e.is_empty()) {
+                reason = "externals";
+            } else {
+                match redraw_signature(&plan, frame) {
+                    Ok(sig) => {
+                        sig_opt = Some(sig);
+                        match self.redraw.prev_sig {
+                            Some(prev) if prev == sig => reason = "reuse",
+                            Some(_) => {
+                                reason = "sig_changed";
+                                // IconOnly 旁路: 恰一个小的动态 draw 变化 → 候选
+                                // (仅记录; 本版本不启用 D, 仍走 Full)。
+                                if let (Some(prev_shape), Some(cur_shape)) =
+                                    (&self.redraw.prev_screen, &cur_shape)
+                                {
+                                    let (cand, why, diag) =
+                                        redraw_icon_candidate(prev_shape, cur_shape);
+                                    icon_diag = diag;
+                                    if let Some(bbox) = cand {
+                                        reason = why;
+                                        // bbox is the pixel-space old∪new union.
+                                        if self.redraw.dirty_replay && redraw_mode == 3 {
+                                            let vw = frame.viewport.width as f32;
+                                            let vh = frame.viewport.height as f32;
+                                            // 1px margin for linear-filter edge pixels;
+                                            // exclude degenerate 1x1 candidates (< 64px²).
+                                            let area = (bbox.2 - bbox.0) * (bbox.3 - bbox.1);
+                                            if area >= 64.0 {
+                                                let x0 = (bbox.0.floor() - 1.0).clamp(0.0, vw) as u32;
+                                                let y0 = (bbox.1.floor() - 1.0).clamp(0.0, vh) as u32;
+                                                let x1 = (bbox.2.ceil() + 1.0).clamp(0.0, vw) as u32;
+                                                let y1 = (bbox.3.ceil() + 1.0).clamp(0.0, vh) as u32;
+                                                if x1 > x0 && y1 > y0 {
+                                                    icon_replay_rect = Some((x0, y0, x1 - x0, y1 - y0));
+                                                }
+                                            }
+                                        }
+                                        icon_bbox = Some(bbox);
+                                    } else {
+                                        reason = why;
+                                    }
+                                }
+                            }
+                            None => reason = "first",
+                        }
+                    }
+                    Err(why) => reason = why,
+                }
+            }
+            let reused = reason == "reuse";
+            let is_icon = reason == "single_small_draw" || reason == "small_multi_draw";
+            let prev_log = self.redraw.prev_sig.unwrap_or(0);
+            if !reused {
+                self.redraw.prev_sig = sig_opt;
+                self.redraw.prev_screen = cur_shape;
+            }
+            self.redraw.last_reuse = reused;
+            self.redraw.frames += 1;
+            if reused {
+                self.redraw.reuse_frames += 1;
+            } else {
+                self.redraw.full_frames += 1;
+            }
+            if redraw_mode == 3 && reused {
+                redraw_engine_skip = true;
+            }
+            let mode_s = match redraw_mode {
+                1 => "classify",
+                2 => "host",
+                _ => "reuse",
+            };
+            let sig_log = sig_opt.unwrap_or(0);
+            let sig_us = t_sig.elapsed().as_micros() as u64;
+            let mut icon_info = icon_bbox
+                .map(|b| format!(" bbox={:.1},{:.1},{:.1},{:.1}", b.0, b.1, b.2, b.3))
+                .unwrap_or_default();
+            if !icon_diag.is_empty() {
+                icon_info.push_str(&format!(" diag={icon_diag}"));
+            }
+            log::warn!(
+                target: "yu-kernel",
+                "[redraw] gfx_frame={} mode={} state={} reason={} sig={:016x} prev={:016x} sig_us={} engine_skip={}{}",
+                frame.frame,
+                mode_s,
+                if reused { "reuse" } else if is_icon { "icon" } else { "full" },
+                reason,
+                sig_log,
+                prev_log,
+                sig_us,
+                u8::from(redraw_engine_skip),
+                icon_info
+            );
+        }
+        if redraw_engine_skip {
+            // Reuse(C): 末屏内容与上一帧等价 → 不 encode/submit/readback/capture;
+            // 复用上一帧 SCREEN 纹理与 screen_surface 快照。tick/输入/音频/计时器已照常执行。
+            self.last_phases = phases;
+            let stats = GpuStats {
+                adapter: self.ctx.adapter_info.clone(),
+                draw_calls: 0,
+                texture_uploads: 0,
+                upload_bytes: 0,
+                total_texture_uploads: self.gpu_textures.total_uploads,
+                total_upload_bytes: self.gpu_textures.total_upload_bytes,
+                pipelines_created: self.pipelines.total_pipelines_created,
+                bind_groups_created: self.pipelines.total_bind_groups_created,
+                pipelines: self.pipelines.pipelines(),
+                bind_groups: self.pipelines.bind_groups(),
+                cached_textures: self.gpu_textures.cached_textures(),
+                offscreen_targets: self.targets.offscreen_count(),
+                layer_composites: self.surfaces.stats().surface_passes as usize,
+                vertex_bytes: 0,
+                readback_bytes: 0,
+            };
+            let (sw, sh) = (frame.viewport.width, frame.viewport.height);
+            let surface = self
+                .backbuffer
+                .clone()
+                .unwrap_or_else(|| Arc::new(Surface::new(sw, sh, [0, 0, 0, 255])));
+            let screen_handle = self.targets.screen().map(|t| (t.id, t.width, t.height));
+            return Ok((WgpuRenderOutput { surface, report, stats }, screen_handle));
+        }
+
+        // ---- DirtyRect replay (opt-in YURIS_DIRTY=replay) -------------------
+        // Only for the alpha-aware single-small-draw candidate (186 story wait
+        // icons).  SCREEN target is persistent across frames (ensure_screen
+        // reuses same size) and the plan's screen pass is side-effect-free
+        // (redraw_screen_shape rejected blits/paints/clear_targets/clear_colors
+        // and text_jobs).  Keep the previous SCREEN pixels, draw only the
+        // screen pass clipped to the dirty rect (all screen draws in order:
+        // lower layers restore the base under the icon, then the new icon;
+        // upper layers are alpha0/offscreen).  All non-screen passes are
+        // dropped because no upload/surface/copy/text work happened (classifier
+        // guarantees it).  If anything is unexpected, keep the Full plan.
+        if let Some(rect) = icon_replay_rect {
+            let screen_count = plan
+                .passes
+                .iter()
+                .filter(|p| p.target == Some(passes::PlannedTarget::Screen))
+                .count();
+            if screen_count == 1 {
+                if let Some(si) = plan
+                    .passes
+                    .iter()
+                    .position(|p| p.target == Some(passes::PlannedTarget::Screen))
+                {
+                    let mut sp = plan.passes.swap_remove(si);
+                    sp.load = true;
+                    sp.clear_targets.clear();
+                    sp.clear_colors.clear();
+                    sp.blits.clear();
+                    sp.paints.clear();
+                    sp.scissor = Some(rect);
+                    let replay_draws = sp.draws.len();
+                    plan.passes.clear();
+                    plan.passes.push(sp);
+                    plan.text_jobs.clear();
+                    log::warn!(
+                        target: "yu-kernel",
+                        "[dirty] replay frame={} rect={},{},{},{} draws={}",
+                        frame.frame,
+                        rect.0,
+                        rect.1,
+                        rect.2,
+                        rect.3,
+                        replay_draws
+                    );
+                }
+            }
+        }
 
         let vertex_bytes = bytemuck::cast_slice::<Vertex, u8>(&plan.vertices);
         if !plan.vertices.is_empty() {
@@ -1128,23 +1729,25 @@ impl WgpuRenderer {
         // 「提交 + 可能的读回」,读数被 `queue.submit` 污染(真机日志里
         // `rb` 每帧 374µs~15.7ms 无法区分是哪个)。
         let t_read0 = started.elapsed();
-        let mut screen_surface = {
+        let (screen_surface, main_readback_bytes) = {
             if !needs_cpu_screen {
-                // 实时路径且本帧无 `:/W0/` 兜底需求:不提交读回拷贝。
-                // encoder 仍要提交(它带着本帧全部绘制);`last_surface`
-                // 沿用上一份 —— 本帧没有消费者读它。
+                // 实时路径且本帧无 `:/W0/` 兜底需求:不提交读回拷贝,且直接复用
+                // 已有 `Arc<Surface>`(零 3.3MB CPU clone,零 `force_opaque`)。
                 self.ctx.queue.submit(Some(encoder.finish()));
-                match self.backbuffer.as_deref() {
-                    Some(prev) => prev.clone(),
-                    None => Surface::new(screen_width, screen_height, [0, 0, 0, 255]),
-                }
+                let reused = match self.backbuffer.as_ref() {
+                    Some(prev) if prev.width == screen_width && prev.height == screen_height => {
+                        Arc::clone(prev)
+                    }
+                    _ => Arc::new(Surface::new(screen_width, screen_height, [0, 0, 0, 255])),
+                };
+                (reused, 0u64)
             } else {
                 let screen = self.targets.screen().ok_or_else(|| {
                     Diag::fatal(device::code::TARGET, yu_log::Boundary::Platform)
                         .with_detail("帧结束时没有屏幕目标")
                 })?;
                 let t_inside = started.elapsed();
-                let out = if streaming {
+                let mut out = if streaming {
                     self.readback.read(
                         &self.ctx,
                         &screen.texture,
@@ -1172,7 +1775,11 @@ impl WgpuRenderer {
                         (started.elapsed() - t_read0).as_micros()
                     );
                 }
-                out
+                // 屏幕是 opaque 窗口(与 soft 的最终屏幕归一、浏览器 canvas 的
+                // alphaMode=opaque 一致);组 RT alpha 不进入呈现读回。
+                force_opaque(&mut out);
+                let bytes = out.rgba.len() as u64;
+                (Arc::new(out), bytes)
             }
         };
         let t_readback = started.elapsed() - t_read0;
@@ -1193,11 +1800,6 @@ impl WgpuRenderer {
             .gpu_textures
             .asset_upload_bytes
             .saturating_sub(asset_before);
-        // 屏幕是 opaque 窗口(与 soft 的最终屏幕归一、浏览器 canvas 的
-        // alphaMode=opaque 一致);组 RT alpha 不进入呈现读回。
-        force_opaque(&mut screen_surface);
-        // 后缓冲与返回值共享同一份像素(未缩放时):不再 clone 整帧。
-        let screen_surface = Arc::new(screen_surface);
 
         let readback_bytes;
         let surface = match scale {
@@ -1223,11 +1825,11 @@ impl WgpuRenderer {
                     encoder,
                 )?;
                 force_opaque(&mut surface);
-                readback_bytes = screen_surface.rgba.len() as u64 + surface.rgba.len() as u64;
+                readback_bytes = main_readback_bytes + surface.rgba.len() as u64;
                 Arc::new(surface)
             }
             None => {
-                readback_bytes = screen_surface.rgba.len() as u64;
+                readback_bytes = main_readback_bytes;
                 Arc::clone(&screen_surface)
             }
         };
@@ -1531,6 +2133,10 @@ impl WgpuRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if let Some((sx, sy, sw, sh)) = pass.scissor {
+                // DirtyRect overlay: keep SCREEN outside the dirty rect.
+                render_pass.set_scissor_rect(sx, sy, sw, sh);
+            }
             if let Some(buffer) = vertex_buffer {
                 if !pass.draws.is_empty() {
                     render_pass.set_vertex_buffer(0, buffer.slice(..));
@@ -1817,7 +2423,10 @@ fn force_opaque(surface: &mut Surface) {
     // 每 64 字节一次写 16 个 alpha。`chunks_exact_mut(4)` 的迭代器与
     // 边界检查在 debug 构建下实测 9ms/帧(1100×825),展开后 0.6ms;
     // release 两者都接近内存带宽,结果逐字节相同。
-    let rgba = &mut surface.rgba;
+    opaque_bytes(&mut surface.rgba);
+}
+
+fn opaque_bytes(rgba: &mut [u8]) {
     let mut chunks = rgba.chunks_exact_mut(64);
     for px in &mut chunks {
         px[3] = 255;

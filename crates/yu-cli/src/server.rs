@@ -447,6 +447,34 @@ fn epoch_ms() -> u128 {
 
 // ---------------------------------------------------------------- 引擎循环
 
+// Keep exactly one frame in flight. The previous worker is joined before
+// staging another frame and before any operation which invalidates history.
+type Transfer = yu_backend_wgpu::readback::ScreenTransfer;
+
+#[derive(Default)]
+struct FramePipe {
+    buffer: Transfer,
+    pending: Option<thread::JoinHandle<Result<Transfer, String>>>,
+}
+
+impl FramePipe {
+    fn drain(&mut self) -> CliResult<()> {
+        if let Some(job) = self.pending.take() {
+            self.buffer = job
+                .join()
+                .map_err(|_| Failure::runtime("frame copy worker panicked"))?
+                .map_err(Failure::runtime)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for FramePipe {
+    fn drop(&mut self) {
+        let _ = self.drain();
+    }
+}
+
 fn engine_loop(
     mut engine: Engine,
     control_rx: Receiver<Control>,
@@ -463,9 +491,38 @@ fn engine_loop(
         .checked_sub(Duration::from_millis(DIAG_PUSH_MS))
         .unwrap_or_else(Instant::now);
     // 步进/重放剩余帧数:Some(n) 时临时解除暂停,推进 n 帧后回到暂停。
+    // Opt-in only. A missing or invalid lane count keeps synchronous delivery.
+    let lanes = std::env::var("YURIS_WS_PIPELINE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| matches!(backend, Backend::Wgpu) && (1..=4).contains(n));
+    // 诊断/验收用：tick() 用 frame*frame_ms 的逻辑时钟，不读墙钟；只给固定
+    // 时钟的逐帧像素对照用，正常启动不设该环境变量（仍走 tick_realtime）。
+    let fixed_clock = matches!(
+        std::env::var("YURIS_FIXED_CLOCK").as_deref(),
+        Ok(value) if !value.is_empty() && value != "0"
+    );
+    if fixed_clock {
+        console.emit_host(
+            yu_log::console::HostLevel::Info,
+            "serve",
+            "YURIS_FIXED_CLOCK=1: using Engine::tick() deterministic frame clock",
+        );
+    }
+    let mut pipe = FramePipe::default();
     let mut step_left: Option<u64> = None;
     loop {
         while let Ok(control) = control_rx.try_recv() {
+            if matches!(
+                &control,
+                Control::Restart
+                    | Control::Replay(_)
+                    | Control::Pause(true)
+                    | Control::Reload
+                    | Control::Shutdown
+            ) {
+                pipe.drain()?;
+            }
             match control {
                 Control::Input { button, pressed } => engine.set_input(&button, pressed),
                 Control::Pulse { button } => engine.pulse_input(&button),
@@ -552,6 +609,7 @@ fn engine_loop(
             .unwrap_or(false);
         // 没有观众时不推进:游戏状态只在有人看时前进(输入也只会来自客户端)。
         if paused || !has_clients {
+            pipe.drain()?;
             // 暂停/无人观看：丢弃这段时间，恢复时不快进逻辑/声音时钟。
             engine.reset_realtime_clock();
             thread::sleep(Duration::from_millis(IDLE_SLEEP_MS));
@@ -559,7 +617,19 @@ fn engine_loop(
             continue;
         }
 
-        let rendered = engine.tick_realtime()?;
+        let mut rendered = if fixed_clock {
+            engine.tick()?
+        } else {
+            engine.tick_realtime()?
+        };
+        // Streaming WGPU returns a stale CPU surface. Either refresh it here
+        // or stage this exact frame for the worker below, including its report.
+        if lanes.is_none() && matches!(backend, Backend::Wgpu) {
+            engine.refresh_screen_surface()?;
+            if let Some(fresh) = engine.last_surface_shared() {
+                rendered.surface = fresh;
+            }
+        }
         if let Some(left) = step_left.as_mut() {
             *left = left.saturating_sub(1);
             if *left == 0 {
@@ -582,14 +652,47 @@ fn engine_loop(
                 );
             }
         }
-        let payload = Arc::new(encode_frame(
-            &rendered.report,
-            backend.code(),
-            rendered.report.drawable,
-            paused,
-            &rendered.surface,
-        ));
-        broadcast_frame(&shared, payload);
+        if let Some(count) = lanes {
+            pipe.drain()?;
+            let mapped = engine.stage_screen(std::mem::take(&mut pipe.buffer))?;
+            let sender = Arc::clone(&shared);
+            let report = rendered.report;
+            let code = backend.code();
+            pipe.pending = Some(
+                thread::Builder::new()
+                    .name("yu-frame-copy".into())
+                    .spawn(move || {
+                        let (width, height) = mapped.dimensions();
+                        let mut packet = frame_header(
+                            &report,
+                            code,
+                            report.drawable,
+                            paused,
+                            width,
+                            height,
+                            width as usize * height as usize * 4,
+                        );
+                        let buffer = mapped
+                            .append_opaque(&mut packet, count)
+                            .map_err(|d| d.to_string())?;
+                        broadcast_frame(&sender, Arc::new(packet));
+                        Ok(buffer)
+                    })
+                    .map_err(|err| Failure::runtime(format!("start frame copy: {err}")))?,
+            );
+            if paused {
+                pipe.drain()?;
+            }
+        } else {
+            let payload = Arc::new(encode_frame(
+                &rendered.report,
+                backend.code(),
+                rendered.report.drawable,
+                paused,
+                &rendered.surface,
+            ));
+            broadcast_frame(&shared, payload);
+        }
         update_status(&shared, &engine, paused);
         // H-P1-03:/diag 快照。只有**确实有订阅者**且距上次刷新 ≥500ms
         // 时才构造 DiagReport/JSON;无人订阅时只低成本排空内核缓冲
@@ -821,11 +924,33 @@ fn encode_frame(
     paused: bool,
     surface: &yu_render_core::Surface,
 ) -> Vec<u8> {
+    let mut out = frame_header(
+        report,
+        backend,
+        drawable,
+        paused,
+        surface.width,
+        surface.height,
+        surface.rgba.len(),
+    );
+    out.extend_from_slice(&surface.rgba);
+    out
+}
+
+fn frame_header(
+    report: &FrameReport,
+    backend: u8,
+    drawable: bool,
+    paused: bool,
+    width: u32,
+    height: u32,
+    byte_len: usize,
+) -> Vec<u8> {
     const HEADER: usize = 56;
-    let mut out = Vec::with_capacity(HEADER + surface.rgba.len());
+    let mut out = Vec::with_capacity(HEADER + byte_len);
     out.extend_from_slice(b"YUF1");
-    out.extend_from_slice(&surface.width.to_le_bytes());
-    out.extend_from_slice(&surface.height.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
     out.extend_from_slice(&report.frame.to_le_bytes());
     out.extend_from_slice(&report.ops.to_le_bytes());
     out.extend_from_slice(&report.skipped.to_le_bytes());
@@ -837,9 +962,8 @@ fn encode_frame(
     out.push(backend);
     out.push(u8::from(drawable) | (u8::from(true) << 1) | (u8::from(paused) << 2));
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&(surface.rgba.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(byte_len as u32).to_le_bytes());
     debug_assert_eq!(out.len(), HEADER);
-    out.extend_from_slice(&surface.rgba);
     out
 }
 
