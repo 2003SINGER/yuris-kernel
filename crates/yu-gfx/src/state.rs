@@ -388,6 +388,8 @@ pub struct GfxState {
     /// `diags` 的 BTreeMap 键就是最终 `(code, command, detail)` 序,缓存
     /// 已排序;`frame()` 只需在末尾追加文本图像诊断后再排一次。
     diags_rev: u64,
+    /// X55 P2: 本帧是否发生过 invalidate（有写入→frame_cache 存了也会被下帧丢掉）。
+    frame_dirty: std::cell::Cell<bool>,
     /// X55 P2: 缺席层 CGEND 幂等清理次数（轻量聚合计数；不逐路径生成 verbose 诊断）。
     cgend_absent_skipped: u64,
     diags_cache: std::cell::RefCell<Option<(u64, Vec<error::FrameDiag>)>>,
@@ -661,6 +663,7 @@ impl GfxState {
             window_caption_update: None,
             windows_cache: std::cell::RefCell::new(None),
             diags_rev: 0,
+            frame_dirty: std::cell::Cell::new(false),
             cgend_absent_skipped: 0,
             diags_cache: std::cell::RefCell::new(None),
             frame_cache: std::cell::RefCell::new(None),
@@ -1618,6 +1621,7 @@ impl GfxState {
     /// 释放缓存持有的 `Arc<Layer>`,让下一轮命令可原地改写层对象。
     fn invalidate_frame(&self) {
         self.frame_cache.borrow_mut().take();
+        self.frame_dirty.set(true);
     }
 
     /// 借用形态的域事件入口(#39 / C-02)。
@@ -1868,7 +1872,13 @@ impl GfxState {
         f.diagnostics.sort_by(|a, b| {
             (&a.code, &a.command, &a.detail).cmp(&(&b.code, &b.command, &b.detail))
         });
-        *self.frame_cache.borrow_mut() = Some(f.clone());
+        // X55 P2: 仅当本帧没有任何 invalidate（缓存下帧仍可能命中）时才保存克隆；
+        // 有写入的帧存了也会被下帧 take 掉——s04 稳态每帧 0.16ms 白克隆，直接省掉。
+        if self.frame_dirty.get() {
+            self.frame_dirty.set(false);
+        } else {
+            *self.frame_cache.borrow_mut() = Some(f.clone());
+        }
         f
     }
 
