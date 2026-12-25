@@ -388,6 +388,8 @@ pub struct GfxState {
     /// `diags` 的 BTreeMap 键就是最终 `(code, command, detail)` 序,缓存
     /// 已排序;`frame()` 只需在末尾追加文本图像诊断后再排一次。
     diags_rev: u64,
+    /// X55 P2: 缺席层 CGEND 幂等清理次数（轻量聚合计数；不逐路径生成 verbose 诊断）。
+    cgend_absent_skipped: u64,
     diags_cache: std::cell::RefCell<Option<(u64, Vec<error::FrameDiag>)>>,
     /// 整帧投影缓存:无任何图形状态写入时复用上次 `CompositorFrame`
     /// (只更新帧号),避免每帧全量遍历/排序 500–1000 层。
@@ -432,6 +434,8 @@ pub struct GfxState {
     /// 每次调用都构造 WARN/诊断会把轮询变成日志尖峰;这里按层去重,
     /// 层真正被创建后移除,后续删除再探测才会重新留痕。
     missing_cg_reported: BTreeSet<LayerId>,
+    /// X55 P2: 已记录过 verbose 诊断的缺席 CGEND 路径（仅首见留痕；重复只计数）。
+    missing_cgend_reported: BTreeSet<LayerId>,
     /// `CG[FILE]` 的 `.psb` 探测(宿主注入;`None` = E-mote 不可用)。
     psb_probe: Option<Box<dyn crate::PsbProbe>>,
     /// 已确认是 `.psb` 的资产键。引擎预热/缺资产扫描据此跳过图片解码。
@@ -657,6 +661,7 @@ impl GfxState {
             window_caption_update: None,
             windows_cache: std::cell::RefCell::new(None),
             diags_rev: 0,
+            cgend_absent_skipped: 0,
             diags_cache: std::cell::RefCell::new(None),
             frame_cache: std::cell::RefCell::new(None),
             sorted_cache: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
@@ -664,6 +669,7 @@ impl GfxState {
             preload_pending: BTreeSet::new(),
             preloaded: BTreeSet::new(),
             missing_cg_reported: BTreeSet::new(),
+            missing_cgend_reported: BTreeSet::new(),
             psb_probe: None,
             emote_assets: BTreeSet::new(),
             emote_miss: FxHashMap::default(),
@@ -4086,9 +4092,6 @@ impl GfxState {
     }
 
     fn apply_cgend(&mut self, args: &[ArgValue]) {
-        // X55 P2 experiment: skip repeated verbose missing-layer diagnostics for absent CGEND layers.
-        static CGEND_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let cgend_fast = *CGEND_FAST.get_or_init(|| std::env::var_os("X55_CGEND_FAST").is_some());
         // #7:直接消费事件参数(名字查启动期表),不再经 `resolved_owned`
         // 克隆每个值(字符串 = 整段堆复制)。ID 借用事件字节,归一化时才分配。
         let mut id: Option<&[u8]> = None;
@@ -4126,23 +4129,31 @@ impl GfxState {
             return;
         }
         if !self.nodes.contains_key(&parsed.path) {
-            if cgend_fast {
-                return;
-            }
             // 幂等删除:后置条件「该层不存在」已成立,与成功等价。
-            // 脚本侧是无条件清理(`es.SP.DEL2.SET` 对每个精灵槽都发 CGEND),
-            // 按 Recoverable 报会在演出期刷出上千条无意义 WARN;真正的故障
-            // 由后续对该层的 CGACT/CGINFO 暴露。
-            self.push_diag(
-                "CGEND",
-                error::verbose(
-                    error::code::LAYER_ALREADY_ABSENT,
-                    format!(
-                        "删除本就不存在的图层 `{}`(幂等空操作)",
-                        parsed.path.display()
+            // 脚本侧是无条件清理(`es.SP.DEL2.SET` 对每个精灵槽都发 CGEND);
+            // 单帧 62k 次缺席清理时逐路径生成 verbose detail + push_diag 曾占
+            // ~557ms(host 3002)。每个路径仅在首次留一条 verbose 记录(保持
+            // 幂等诊断语义与 parity 测试)，之后只做轻量聚合计数；真正的故障
+            // 仍由后续对该层的 CGACT/CGINFO 暴露；需要诊断时读 cgend_absent_skipped()。
+            // 最多保留 32 条不同路径的 verbose 记录；单帧数千种缺席路径本身
+            // 是脚本风暴噪声，其余全部聚合到计数，避免诊断 HashMap 被灌爆。
+            const MAX_REPORTED_ABSENT_CGEND: usize = 32;
+            if self.missing_cgend_reported.len() < MAX_REPORTED_ABSENT_CGEND
+                && self.missing_cgend_reported.insert(parsed.path.clone())
+            {
+                self.push_diag(
+                    "CGEND",
+                    error::verbose(
+                        error::code::LAYER_ALREADY_ABSENT,
+                        format!(
+                            "删除本就不存在的图层 `{}`(幂等空操作)",
+                            parsed.path.display()
+                        ),
                     ),
-                ),
-            );
+                );
+            } else {
+                self.cgend_absent_skipped = self.cgend_absent_skipped.saturating_add(1);
+            }
             return;
         }
         let removed = self.remove_subtree(&parsed.path);
@@ -6597,6 +6608,11 @@ impl GfxState {
     /// 记录表面执行端口错误(诊断,不改变已提交表面)。
     pub fn push_surface_error(&mut self, d: Diag) {
         self.push_diag("surface", d);
+    }
+
+    /// X55 P2: 缺席层 CGEND 幂等清理次数（聚合计数，替代逐路径 verbose 诊断）。
+    pub fn cgend_absent_skipped(&self) -> u64 {
+        self.cgend_absent_skipped
     }
 
     fn push_diag(&mut self, command: &str, d: Diag) {
