@@ -483,6 +483,85 @@ struct FrameRow {
     sound_slow_seeks: u32,
 }
 
+/// X55 v2 P1：显式 present mode 选择（仅桌面宿主；默认仍走原 AutoVsync/AutoNoVsync 规则）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentModeChoice {
+    AutoVsync,
+    AutoNoVsync,
+    Fifo,
+    Mailbox,
+    Immediate,
+}
+
+impl PresentModeChoice {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "autovsync" | "auto" => Ok(Self::AutoVsync),
+            "autonosync" => Ok(Self::AutoNoVsync),
+            "fifo" => Ok(Self::Fifo),
+            "mailbox" => Ok(Self::Mailbox),
+            "immediate" => Ok(Self::Immediate),
+            other => Err(format!(
+                "未知 present mode `{other}`（可选 autovsync|autonosync|fifo|mailbox|immediate）"
+            )),
+        }
+    }
+    pub fn to_wgpu(self) -> wgpu::PresentMode {
+        match self {
+            Self::AutoVsync => wgpu::PresentMode::AutoVsync,
+            Self::AutoNoVsync => wgpu::PresentMode::AutoNoVsync,
+            Self::Fifo => wgpu::PresentMode::Fifo,
+            Self::Mailbox => wgpu::PresentMode::Mailbox,
+            Self::Immediate => wgpu::PresentMode::Immediate,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoVsync => "AutoVsync",
+            Self::AutoNoVsync => "AutoNoVsync",
+            Self::Fifo => "Fifo",
+            Self::Mailbox => "Mailbox",
+            Self::Immediate => "Immediate",
+        }
+    }
+}
+
+fn resolved_present_hint(mode: wgpu::PresentMode, caps: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+    match mode {
+        wgpu::PresentMode::AutoVsync => {
+            if caps.contains(&wgpu::PresentMode::FifoRelaxed) {
+                wgpu::PresentMode::FifoRelaxed
+            } else {
+                wgpu::PresentMode::Fifo
+            }
+        }
+        wgpu::PresentMode::AutoNoVsync => {
+            if caps.contains(&wgpu::PresentMode::Immediate) {
+                wgpu::PresentMode::Immediate
+            } else if caps.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else {
+                wgpu::PresentMode::Fifo
+            }
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod present_mode_tests {
+    use super::*;
+    #[test]
+    fn present_choice_parse_and_hint() {
+        assert_eq!(PresentModeChoice::parse(" mailbox ").unwrap(), PresentModeChoice::Mailbox);
+        assert_eq!(PresentModeChoice::parse("auto").unwrap(), PresentModeChoice::AutoVsync);
+        assert!(PresentModeChoice::parse("bogus").is_err());
+        let caps = [wgpu::PresentMode::Fifo, wgpu::PresentMode::Mailbox];
+        assert_eq!(resolved_present_hint(wgpu::PresentMode::AutoVsync, &caps), wgpu::PresentMode::Fifo);
+        assert_eq!(resolved_present_hint(wgpu::PresentMode::AutoNoVsync, &caps), wgpu::PresentMode::Mailbox);
+    }
+}
+
 /// 宿主参数(由 `yu-desktop` CLI 填充)。
 #[derive(Clone, Debug)]
 pub struct HostOptions {
@@ -565,6 +644,8 @@ pub struct HostOptions {
     pub res_probe: bool,
     /// 立绘层表面退化判异(只在异常时打印;`--spl-probe`)。
     pub spl_probe: bool,
+    /// P1：显式 present mode（`--present-mode` 或 `YURIS_PRESENT_MODE`）；`None` = 旧默认规则。
+    pub present_mode: Option<PresentModeChoice>,
 }
 
 impl Default for HostOptions {
@@ -600,6 +681,7 @@ impl Default for HostOptions {
             record: false,
             res_probe: false,
             spl_probe: false,
+            present_mode: None,
         }
     }
 }
@@ -658,6 +740,7 @@ impl Presenter {
         window: Arc<Window>,
         gpu: &yu_backend_wgpu::GpuContext,
         target_fps: u32,
+        requested_present: Option<PresentModeChoice>,
     ) -> Result<Self, String> {
         let size = window.inner_size();
         let width = size.width.max(1);
@@ -697,10 +780,25 @@ impl Presenter {
         }
         // 默认 60fps 用 vsync 防撕裂;`--fps` 明确高于 60 时改用无 vsync 呈现,
         // 否则宿主节拍放开到 120/1000 也会被 swapchain 刷新率卡在 60Hz。
-        let present_mode = if target_fps > 60 {
+        let legacy_present = if target_fps > 60 {
             wgpu::PresentMode::AutoNoVsync
         } else {
             wgpu::PresentMode::AutoVsync
+        };
+        let present_mode = match requested_present {
+            Some(choice) => {
+                let mode = choice.to_wgpu();
+                if !matches!(mode, wgpu::PresentMode::AutoVsync | wgpu::PresentMode::AutoNoVsync)
+                    && !caps.present_modes.contains(&mode)
+                {
+                    return Err(format!(
+                        "present mode {:?} 不受支持; surface present_modes={:?}",
+                        mode, caps.present_modes
+                    ));
+                }
+                mode
+            }
+            None => legacy_present,
         };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -714,6 +812,22 @@ impl Presenter {
             view_formats: vec![],
         };
         surface.configure(&device, &config);
+        host_line!(
+            "yu-desktop: surface present_modes={:?} formats={:?} alpha_modes={:?} usages={:?}",
+            caps.present_modes,
+            caps.formats,
+            caps.alpha_modes,
+            caps.usages
+        );
+        host_line!(
+            "yu-desktop: present requested={} chosen={:?} resolved_hint={:?} default_rule={} latency={} format={:?}",
+            requested_present.map(|c| c.label()).unwrap_or("default"),
+            present_mode,
+            resolved_present_hint(present_mode, &caps.present_modes),
+            if target_fps > 60 { "AutoNoVsync(fps>60)" } else { "AutoVsync(fps<=60)" },
+            config.desired_maximum_frame_latency,
+            format
+        );
 
         Ok(Self {
             surface,
@@ -2683,7 +2797,12 @@ impl ApplicationHandler for App {
             }
         };
         let presenter = match self.engine.wgpu_renderer() {
-            Some(renderer) => Presenter::new(window.clone(), renderer.gpu(), self.opts.fps),
+            Some(renderer) => Presenter::new(
+                window.clone(),
+                renderer.gpu(),
+                self.opts.fps,
+                self.opts.present_mode,
+            ),
             None => {
                 Err("桌面宿主仅支持 --backend wgpu(soft 产品后端已移除)".to_string())
             }

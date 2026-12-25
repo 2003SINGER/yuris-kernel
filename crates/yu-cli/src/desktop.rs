@@ -72,6 +72,20 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     let max_step_ms = parse_opt::<u32>(&mut args, "max-step-ms")?.filter(|ms| *ms > 0);
     // 固定步长回放:性能/像素对拍专用(牺牲墙钟语义,换可复现)。
     let fixed_step = args.switch("fixed-step");
+    // P1 present mode：显式 CLI 优先于环境变量；都不给时保持旧 AutoVsync 规则。
+    let present_mode = match args.flag("present-mode") {
+        Some(raw) => Some(
+            yu_host_desktop::PresentModeChoice::parse(&raw)
+                .map_err(|e| Failure::usage(format!("--present-mode: {e}")))?,
+        ),
+        None => match std::env::var("YURIS_PRESENT_MODE") {
+            Ok(raw) if !raw.trim().is_empty() => Some(
+                yu_host_desktop::PresentModeChoice::parse(&raw)
+                    .map_err(|e| Failure::usage(format!("YURIS_PRESENT_MODE: {e}")))?,
+            ),
+            _ => None,
+        },
+    };
     // 帧步进器(debug-ui):默认推进帧数 / 取证目录 / 启动即暂停。
     // 帧数在面板里也能改;这里只是启动值。
     let step_frames = parse_opt::<u32>(&mut args, "step-frames")?
@@ -359,6 +373,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             record,
             res_probe,
             spl_probe,
+            present_mode,
         },
     )
     .map_err(|error| Failure::runtime(error))
@@ -424,6 +439,7 @@ fn usage() -> String {
      \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui[=PANELS]]\n\
      \x20      [--no-sound] [--script case.json] [--save-root DIR]\n\
      \x20      [--log-file PATH] [--frame-stats CSV] [--fps-monitor] [--profile-frames 1,4,340] [--pump-cap N]\n\
+     \x20      [--present-mode autovsync|autonosync|fifo|mailbox|immediate]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\
      \x20      [--step-frames N] [--capture-dir DIR] [--paused] [--step-to N] [--record]\n\
      \n\
