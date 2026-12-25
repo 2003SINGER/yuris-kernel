@@ -2233,6 +2233,31 @@ fn cgend_on_absent_layer_is_idempotent_verbose() {
     assert_eq!(entry.severity, "Verbose", "幂等删除属最低档,默认不显示");
 }
 
+/// X55 P2：同一缺席 CGEND 路径重复调用时，只保留首条 Verbose 诊断，其余进聚合计数。
+#[test]
+fn cgend_repeated_absent_path_is_counted_without_diag_storm() {
+    let table = table();
+    let mut gfx = state();
+    let mut events = vec![frame_start(1)];
+    for _ in 0..64 {
+        events.push(call(
+            1,
+            "CGEND",
+            vec![arg(&table, "CGEND", "ID", s("NEVER_CREATED_REPEAT"))],
+        ));
+    }
+    events.push(frame_end(1));
+    gfx.consume_events(&events);
+    let f = gfx.frame();
+    let entries: Vec<_> = f
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "gfx.layer.already_absent")
+        .collect();
+    assert_eq!(entries.len(), 1, "同一缺席路径只应留一条诊断");
+    assert_eq!(gfx.cgend_absent_skipped(), 63, "其余 63 次只应进聚合计数");
+}
+
 /// `CGINFO[TEX]` 读**图层种类**(REA `0x43d962`:`movsx [层+0xa4]`;
 /// 1=图像,2=组);不是 `CG[TEX=]` 的写入值。层不存在时回 0(类型探测语义)。
 ///
