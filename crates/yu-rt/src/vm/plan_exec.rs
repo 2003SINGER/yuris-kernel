@@ -94,6 +94,11 @@ impl Vm {
                             self.prof_calls = self.prof_calls.wrapping_add(1);
                             rate = self.prof_sample;
                         }
+                        crate::vm::probe_native_entry(script_id, pc);
+                        if self.try_native_keycheck_entry(st, script_id, pc) {
+                            self.plan_last = Some((script_id, plan));
+                            return Ok(StepOutcome::Continue);
+                        }
                         let out = self.exec_plan_op(st, task, op);
                         if let (Some(started), Some(opcode)) =
                             (profile_started, plan.opcodes.get(ir as usize).copied())
@@ -193,6 +198,16 @@ impl Vm {
             };
             let pc = st.pc;
             self.cur_pc = pc;
+            if !matches!(op, FastOp::Slow { .. }) {
+                crate::vm::probe_native_entry(script_id, pc);
+                if self.try_native_keycheck_entry(st, script_id, pc) {
+                    if INSTRUMENTED && self.command_counters {
+                        fast_steps += 1;
+                    }
+                    executed += 1;
+                    continue;
+                }
+            }
             if matches!(op, FastOp::Slow { .. }) {
                 if INSTRUMENTED && self.command_counters {
                     slow_steps += 1;
