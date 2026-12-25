@@ -99,6 +99,10 @@ impl Vm {
                             self.plan_last = Some((script_id, plan));
                             return Ok(StepOutcome::Continue);
                         }
+                        if self.try_native_xyref3_entry(st, script_id, pc) {
+                            self.plan_last = Some((script_id, plan));
+                            return Ok(StepOutcome::Continue);
+                        }
                         let out = self.exec_plan_op(st, task, op);
                         if let (Some(started), Some(opcode)) =
                             (profile_started, plan.opcodes.get(ir as usize).copied())
@@ -201,6 +205,13 @@ impl Vm {
             if !matches!(op, FastOp::Slow { .. }) {
                 crate::vm::probe_native_entry(script_id, pc);
                 if self.try_native_keycheck_entry(st, script_id, pc) {
+                    if INSTRUMENTED && self.command_counters {
+                        fast_steps += 1;
+                    }
+                    executed += 1;
+                    continue;
+                }
+                if self.try_native_xyref3_entry(st, script_id, pc) {
                     if INSTRUMENTED && self.command_counters {
                         fast_steps += 1;
                     }

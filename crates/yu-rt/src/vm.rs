@@ -46,6 +46,7 @@ use crate::value::{ElemType, Value, VarRef, VarSpace, VariableStore};
 
 pub(crate) mod handlers;
 mod native_keycheck;
+mod native_xyref3;
 mod plan_exec;
 pub use handlers::HandlerKind;
 
@@ -769,6 +770,8 @@ pub struct Vm {
     plan_ref_steps: u64,
     /// X55 P2 KEYCHECK native identity cache: (script_id, whole_fp, body_fp, matched).
     native_keycheck_identity: Option<(u32, u64, u64, bool)>,
+    /// X55 P2 XYREF3 native identity cache.
+    native_xyref3_identity: Option<(u32, u64, u64, bool)>,
     /// 最近一次 `step_command_budget` 实际推进的命令数(调度器计账)。
     batch_stepped: u64,
     /// `GOSUB`/`GO` 常量标签按调用点缓存(`(script_id, pc)` → 目标)。
@@ -1263,6 +1266,7 @@ impl Vm {
             plan_slow_steps: 0,
             plan_ref_steps: 0,
             native_keycheck_identity: None,
+            native_xyref3_identity: None,
             batch_stepped: 1,
             label_cache: rustc_hash::FxHashMap::default(),
             scheduler: Scheduler::new(),
@@ -4080,6 +4084,9 @@ impl Vm {
         let profile_started = profile_started.flatten();
         crate::vm::probe_native_entry(st.script_id, cmd.pc);
         if self.try_native_keycheck_entry(st, st.script_id, cmd.pc) {
+            return Ok(StepOutcome::Continue);
+        }
+        if self.try_native_xyref3_entry(st, st.script_id, cmd.pc) {
             return Ok(StepOutcome::Continue);
         }
         let out = self.dispatch(st, task, cmd);
