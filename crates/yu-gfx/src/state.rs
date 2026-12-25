@@ -6285,6 +6285,11 @@ impl GfxState {
             .sorted_children(None, cache)
             .iter()
             .rev()
+            .filter(|id| {
+                self.nodes
+                    .get(*id)
+                    .is_some_and(|n| n.layer.is_group() || !n.children.is_empty())
+            })
             .map(|id| (id.clone(), false))
             .collect();
         while let Some((id, expanded)) = stack.pop() {
@@ -6307,7 +6312,13 @@ impl GfxState {
                 continue;
             }
             for child in self.sorted_children(Some(&id), cache).iter().rev() {
-                stack.push((child.clone(), false));
+                if self
+                    .nodes
+                    .get(child)
+                    .is_some_and(|n| n.layer.is_group() || !n.children.is_empty())
+                {
+                    stack.push((child.clone(), false));
+                }
             }
         }
 
@@ -6422,6 +6433,14 @@ impl GfxState {
         emitted: &rustc_hash::FxHashSet<LayerId>,
         cache: &mut ProbeCache,
     ) {
+        // X55: 顶层叶子图像层占绝大多数；直接 emit，避免为每个叶子建
+        // Vec<Frame> 栈、克隆 LayerId、再 pop 一次 Emit 的固定开销。
+        if let Some(node) = self.nodes.get(id) {
+            if !node.layer.is_group() && node.children.is_empty() {
+                self.emit_image_layer_leaf(node, out, cache);
+                return;
+            }
+        }
         enum Frame {
             Enter(LayerId),
             Group(LayerId),
@@ -6466,40 +6485,23 @@ impl GfxState {
                     let Some(node) = self.nodes.get(&id) else {
                         continue;
                     };
-                    // 层的**表面**可以没有基图:官方 `CGACT` 在命令时刻
-                    // malloc 一块表面写进 `*(层+0x90)`(REA `0x42f809`
-                    // 尾部 `*(iVar4 + 0x90) = local_68`),之后绘制读的就是
-                    // 它,与 `+0x78`(源图指针)无关。所以「无基图」不等于
-                    // 「画不出像素」—— 只要本帧有可执行的图像加工/复制把像素
-                    // 产出到该层,它就是可绘制的。
-                    //
-                    // 旧实现按 `texture != None` 过滤,会让
-                    // `es_SPExec.yst` 的动画帧层(基图 None、像素来自
-                    // `SIZE2` 加工)整层不上屏 ⇒ 立绘眨眼/换表情闪空白。
-                    let has_surface = !matches!(node.layer.texture, TextureRef::None);
-                    // `A<=0` + Normal + 无过渡在软合成器里本来就跳过
-                    // (`compose.rs draw_image`);同样条件在这里直接不进
-                    // 呈现 op,避免 ERIS 精灵池按脚本建立的数百个 A=0
-                    // 缓冲层(`es.SP.DRAW` 每批 100 个 `CG[ID=... A=0]`)
-                    // 每帧占用投影/规划/绘制。保持 status/parts 检查可执行,
-                    // 不吞掉未实现字段的诊断。
-                    let transparent_normal = node.layer.alpha <= 0
-                        && node.layer.transition.is_none()
-                        && node.layer.blend.engine_effective() == BlendMode::Normal
-                        && node.layer.parts.is_empty()
-                        && matches!(
-                            node.layer.status,
-                            crate::layer::LayerStatus::Executable
-                        )
-                        && matches!(
-                            node.layer.texture_status,
-                            crate::layer::LayerStatus::Executable
-                        );
-                    if node.layer.visible && has_surface && !transparent_normal {
-                        out.push(self.op_for_layer(&node.layer, cache));
-                    }
+                    self.emit_image_layer_leaf(node, out, cache);
                 }
             }
+        }
+    }
+
+    /// X55: 叶子/普通图像层 emit 条件（从旧 Frame::Emit 原样抽出）。
+    fn emit_image_layer_leaf(&self, node: &Node, out: &mut Vec<Op>, cache: &mut ProbeCache) {
+        let has_surface = !matches!(node.layer.texture, TextureRef::None);
+        let transparent_normal = node.layer.alpha <= 0
+            && node.layer.transition.is_none()
+            && node.layer.blend.engine_effective() == BlendMode::Normal
+            && node.layer.parts.is_empty()
+            && matches!(node.layer.status, crate::layer::LayerStatus::Executable)
+            && matches!(node.layer.texture_status, crate::layer::LayerStatus::Executable);
+        if node.layer.visible && has_surface && !transparent_normal {
+            out.push(self.op_for_layer(&node.layer, cache));
         }
     }
 
