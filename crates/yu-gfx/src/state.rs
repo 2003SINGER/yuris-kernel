@@ -4086,6 +4086,9 @@ impl GfxState {
     }
 
     fn apply_cgend(&mut self, args: &[ArgValue]) {
+        // X55 P2 experiment: skip repeated verbose missing-layer diagnostics for absent CGEND layers.
+        static CGEND_FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cgend_fast = *CGEND_FAST.get_or_init(|| std::env::var_os("X55_CGEND_FAST").is_some());
         // #7:直接消费事件参数(名字查启动期表),不再经 `resolved_owned`
         // 克隆每个值(字符串 = 整段堆复制)。ID 借用事件字节,归一化时才分配。
         let mut id: Option<&[u8]> = None;
@@ -4123,6 +4126,9 @@ impl GfxState {
             return;
         }
         if !self.nodes.contains_key(&parsed.path) {
+            if cgend_fast {
+                return;
+            }
             // 幂等删除:后置条件「该层不存在」已成立,与成功等价。
             // 脚本侧是无条件清理(`es.SP.DEL2.SET` 对每个精灵槽都发 CGEND),
             // 按 Recoverable 报会在演出期刷出上千条无意义 WARN;真正的故障
