@@ -398,7 +398,7 @@ impl Vm {
     #[inline]
     fn native_mousecheck_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("X55_NATIVE_MOUSECHECK").is_some())
+        *ON.get_or_init(|| !matches!(std::env::var("X55_NATIVE_MOUSECHECK").ok().as_deref(), Some("0" | "off" | "false" | "no")))
     }
 
     fn mousecheck_identity_matches(&mut self, script_id: u32, b: &MouseCheckBinding) -> bool {

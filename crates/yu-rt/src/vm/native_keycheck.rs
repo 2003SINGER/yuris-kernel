@@ -418,7 +418,7 @@ impl Vm {
     #[inline]
     fn native_keycheck_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("X55_NATIVE_KEYCHECK").is_some())
+        *ON.get_or_init(|| !matches!(std::env::var("X55_NATIVE_KEYCHECK").ok().as_deref(), Some("0" | "off" | "false" | "no")))
     }
 
     fn keycheck_identity_matches(&mut self, script_id: u32, b: &KeyCheckBinding) -> bool {
