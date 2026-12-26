@@ -2806,6 +2806,33 @@ impl Vm {
         self.emit_domain(domain, name, args);
     }
 
+    /// 借用切片版域事件入口:同步宿主路径直接 `apply_domain(..., args_slice)`，
+    /// 调用方无需为构造 `Vec<ArgValue>` 分配（XYREF3 native 每个 CG 用栈上
+    /// SmallVec 传入）。非同步消费条件完全同 [`emit_domain_borrowed`]。
+    pub(crate) fn emit_domain_borrowed_slice(
+        &mut self,
+        domain: crate::event::Domain,
+        name: &str,
+        args: &[crate::event::ArgValue],
+    ) {
+        if !self.record_events
+            && matches!(
+                domain,
+                crate::event::Domain::Graphics | crate::event::Domain::Window
+            )
+            && self.graphics_host.is_some()
+        {
+            let frame = self.frame;
+            let script = Some(self.cur_script);
+            let pc = Some(self.cur_pc);
+            if let Some(host) = self.graphics_host.as_mut() {
+                host.apply_domain(domain, name, args, frame, script, pc);
+            }
+            return;
+        }
+        self.emit_domain(domain, name, args.to_vec());
+    }
+
     /// 控制流事件(`Jump`):只在事件流开启时入队。
     ///
     /// `record_events=false` 时引擎只统计事件条数,不读取 `Jump`;而场景

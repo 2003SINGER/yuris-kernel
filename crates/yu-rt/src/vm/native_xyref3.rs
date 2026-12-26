@@ -429,13 +429,14 @@ impl Vm {
             let pc = b.cg_pcs[cg.state as usize];
             self.cur_script = st.script_id;
             self.cur_pc = pc;
-            let mut args = vec![ArgValue::new(b.cg_name_kind, Value::Str(cg.name.clone()))];
+            let mut args: smallvec::SmallVec<[ArgValue; 3]> = smallvec::SmallVec::new();
+            args.push(ArgValue::new(b.cg_name_kind, Value::Str(cg.name.clone())));
             if let Some(xk) = b.cg_x_kind {
                 let Some(xv) = cg.x else { return false; };
                 args.push(ArgValue::new(xk, Value::Int(xv)));
             }
             args.push(ArgValue::new(b.cg_y_kind, Value::Int(cg.y)));
-            self.emit_domain_borrowed(crate::event::Domain::Graphics, "CG", args);
+            self.emit_domain_borrowed_slice(crate::event::Domain::Graphics, "CG", &args);
         }
         st.pc = b.exit_pc;
         true
