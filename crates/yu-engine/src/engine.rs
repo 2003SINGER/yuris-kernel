@@ -2836,6 +2836,17 @@ pub(crate) fn emote_external_maps(
         if matches!(&sink, RenderSink::Skip) {
             // skip tick:保留上一帧呈现面/渲染报告,不调用 renderer;
             // 但本 tick 的 VM/状态/frame 诊断/逻辑帧已经全部推进。
+            // X55 Reuse two-phase: Skip 作为“准备帧”阶段时，后续可能用
+            // encode_last_frame_to_target/render_prepared_to_target 渲染这一帧；
+            // 这里必须把本帧 E-mote 外部纹理保存下来（否则会沿用旧纹理）。
+            #[cfg(feature = "backend-wgpu")]
+            {
+                let wgpu_externals = match &emote_external {
+                    Some(RenderExternal::Wgpu(textures)) => Some(*textures),
+                    _ => None,
+                };
+                self.last_wgpu_externals = wgpu_externals.cloned();
+            }
             let prev = self.last_report.clone();
             let out = FrameReport {
                 frame: frame.frame,
@@ -4418,6 +4429,70 @@ pub(crate) fn emote_external_maps(
             }
         };
         Ok(())
+    }
+
+    /// X55 P2 Reuse: 最近一次 tick 构建的 `CompositorFrame` 的可见内容签名。
+    /// `None` = 还没有 frame。纯函数，不改变状态；仅在 live realtime 的
+    /// Reuse 两阶段（`tick_realtime_skip_render` 之后）使用。
+    pub fn last_frame_signature(&self) -> Option<u64> {
+        self.last_frame
+            .as_deref()
+            .map(yu_gfx::redraw::compositor_signature)
+    }
+
+    /// X55 P2 Reuse: 渲染由前一次 `tick_realtime_skip_render[_at]` 准备好的
+    /// `last_frame` 到宿主的 direct swapchain target（不推进 VM、不二次 tick）。
+    /// 仅在 `encode_last_frame_to_target` 的基础上补账 render 报告/耗时，
+    /// 供 host 在“准备 → 签名变化 → 全量渲染”路径使用。
+    #[cfg(feature = "backend-wgpu")]
+    pub fn render_prepared_to_target(
+        &mut self,
+        target: &DirectRenderTarget<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> CliResult<FrameReport> {
+        let frame = self
+            .last_frame
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Failure::runtime("没有准备好的帧可渲染"))?;
+        let wgpu_externals = self.last_wgpu_externals.clone();
+        let render_started = Instant::now();
+        let out = match &mut self.renderer {
+            Renderer::Wgpu { renderer } => renderer
+                .render_frame_to_target(&frame, wgpu_externals.as_ref(), target, encoder)
+                .map_err(|d| Failure::runtime(format!("wgpu 直出已准备帧失败: {d}")))?,
+            #[cfg(not(feature = "backend-wgpu"))]
+            Renderer::Unsupported => {
+                return Err(Failure::usage("本构建未启用 backend-wgpu feature"))
+            }
+        };
+        let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+        let tick_ms = self.last_report.tick_ms;
+        let out_report = Arc::new(out.report);
+        let mut report = self.last_report.clone();
+        report.ops = out_report.ops_total as u32;
+        report.skipped = out_report.skipped_ops_total;
+        report.executed = out_report.ops_drawn as u32;
+        report.passes = out_report.passes as u32;
+        report.layers = out_report.layers as u32;
+        report.active_layers = out_report.active_layers as u32;
+        report.visible = out_report.visible_layers as u32;
+        report.render_ms = render_ms;
+        report.ms = tick_ms + render_ms;
+        self.last_render_out = None;
+        self.screen_identity = Some((0, target.width, target.height));
+        self.last_surface_fresh = false;
+        self.direct_present = true;
+        self.last_capture_ms = 0.0;
+        self.last_surface = None;
+        self.last_render = Some(out_report);
+        if let Some(last) = self.render_history.back_mut() {
+            *last = render_ms;
+        } else {
+            push_history(&mut self.render_history, render_ms);
+        }
+        self.last_report = report.clone();
+        Ok(report)
     }
 
     /// 同步读回当前屏幕纹理到 `last_surface`(流式模式下 `last_surface`

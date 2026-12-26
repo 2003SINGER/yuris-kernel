@@ -1040,6 +1040,13 @@ struct App {
     pacer: pacer::FramePacer,
     /// 实际跳过呈现的 tick 数(统计/调试面板)。
     present_skipped: u64,
+    /// X55 P2 Reuse opt-in (`X55_REDRAW=reuse`): 静态帧签名相同则 live 跳过
+    /// acquire/render/present（VM/音频照常推进）。默认 off。
+    redraw_reuse_enabled: bool,
+    /// Reuse 判定状态（纯逻辑 `yu_gfx::redraw::ReuseGate`）。
+    redraw_gate: yu_gfx::redraw::ReuseGate,
+    /// 本 tick 前是否收到非 Redraw 事件（输入/窗口变化）→ 强制全量。
+    redraw_forced: bool,
     /// 最近一次实时节拍判定(fps/skip/lag 统计)。
     last_pace: Option<(u32, bool, pacer::PaceStep)>,
     /// `--step-to`:还要推进到的逻辑帧(`None` = 没有待办)。
@@ -1227,6 +1234,12 @@ impl App {
             stepper: step,
             pacer: pacer::FramePacer::default(),
             present_skipped: 0,
+            redraw_reuse_enabled: matches!(
+                std::env::var("X55_REDRAW").ok().as_deref(),
+                Some("reuse" | "1" | "on" | "true" | "yes")
+            ),
+            redraw_gate: yu_gfx::redraw::ReuseGate::new(),
+            redraw_forced: false,
             last_pace: None,
             step_to,
             dump_layers_at: std::env::var("YU_DUMP_LAYERS_AT")
@@ -2026,6 +2039,15 @@ impl App {
     /// 是否有待回答的 DIALOG(模态期:egui 呈现 + 抑制游戏输入)。
     fn dialog_pending(&self) -> bool {
         !self.engine.pending_dialogs().is_empty()
+    }
+
+    /// X55 Reuse: egui 是否需要本帧呈现（同 draw() 的 wants_egui 条件）。
+    /// 有面板/冻结/对话框/卡住横幅时强制全量，避免把 egui 更新跳过。
+    fn egui_wants_presentation(&self) -> bool {
+        self.freeze.is_some()
+            || self.visible_panels.any()
+            || self.dialog_pending()
+            || self.attention_hint().is_some()
     }
 
     /// 把内核的 CP932 对话框请求转成统一宿主 UI 视图。
@@ -2863,6 +2885,9 @@ impl ApplicationHandler for App {
         if window.id() != window_id {
             return;
         }
+        if !matches!(&event, WindowEvent::RedrawRequested) {
+            self.redraw_forced = true;
+        }
         // egui 只在面板/冻结横幅/DIALOG 模态真正可见时才允许消费游戏输入。
         // 惰性化后 `egui_ctx` 保留“上一帧指针在面板上”的记忆;若仍按它
         // 拦截事件,隐藏面板后游戏会永久收不到鼠标/键盘。
@@ -3197,7 +3222,7 @@ impl ApplicationHandler for App {
         let live_realtime = tick_kind == stepper::TickKind::Live && !self.opts.fixed_step;
         // 上一 tick 判出的 skip 标志只作用于这一 tick,且仅桌面实时路径
         // 消费;固定步长/步进/暂停帧始终完整渲染。
-        let skip_present = if live_realtime {
+        let mut skip_present = if live_realtime {
             self.pacer.take_skip()
         } else {
             self.pacer.clear_pending();
@@ -3209,7 +3234,32 @@ impl ApplicationHandler for App {
             .window
             .as_ref()
             .is_some_and(|w| w.is_minimized().unwrap_or(false));
-        let mut pending = if skip_present || minimized || self.presenter.is_none() {
+        // X55 P2 Reuse (opt-in): live realtime 两阶段。先只准备帧、再看签名；
+        // 相同则完全不 acquire/render/present，否则现在才 acquire 并渲染
+        // 已准备的帧（避免二次 tick / 未初始化 swapchain 图）。
+        let reuse_requested = self.redraw_reuse_enabled
+            && live_realtime
+            && !skip_present
+            && !selftest
+            && !minimized
+            && self.presenter.is_some()
+            && !self.redraw_forced
+            && !self.egui_wants_presentation()
+            && !self.stepper.wants_capture(stepper::Phase::Live)
+            && self.profile_frames.is_empty()
+            && !self.profile_commands
+            && self.engine.movie_backend_active() == "none";
+        if !reuse_requested {
+            // 非复用帧（输入/egui/固定步进/官方 skip/暂停等）都会真实呈现
+            // 或另有状态变化；丢弃旧签名，防止之后与过期的已呈现帧误比。
+            self.redraw_gate.reset();
+        }
+        self.redraw_forced = false;
+        let mut pending = if skip_present
+            || minimized
+            || self.presenter.is_none()
+            || reuse_requested
+        {
             None
         } else {
             match self.acquire_pending() {
@@ -3224,6 +3274,7 @@ impl ApplicationHandler for App {
             Offscreen(yu_engine::engine::RenderedFrame),
             Direct,
             Skipped,
+            Reused,
         }
         let outcome = panic_guard::catch(
             Phase::Tick,
@@ -3240,6 +3291,44 @@ impl ApplicationHandler for App {
                 // 官方 skip tick:VM/状态/逻辑帧照走,仅跳过 render。
                 self.engine.tick_realtime_skip_render()?;
                 return Ok(TickOutput::Skipped);
+            }
+            if reuse_requested {
+                // 阶段 A: VM/事件/逻辑帧/frame 构建，不渲染。
+                self.engine.tick_realtime_skip_render()?;
+                let reuse = match self.engine.last_frame_signature() {
+                    Some(sig) => self.redraw_gate.decide(true, false, sig),
+                    None => {
+                        self.redraw_gate.reset();
+                        false
+                    }
+                };
+                if reuse {
+                    return Ok(TickOutput::Reused);
+                }
+                // 阶段 B: 签名变了 → 现在 acquire，渲染已准备的帧。
+                let mut item = match self.acquire_pending() {
+                    Ok(Some(item)) => item,
+                    Ok(None) => {
+                        return Err(yu_engine::Failure::runtime(
+                            "redraw reuse: acquire 返回空帧",
+                        ))
+                    }
+                    Err(error) => {
+                        return Err(yu_engine::Failure::runtime(format!(
+                            "redraw reuse: acquire 失败: {error}"
+                        )))
+                    }
+                };
+                let target = yu_engine::engine::DirectRenderTarget {
+                    view: &item.view,
+                    format: item.format,
+                    width: item.width,
+                    height: item.height,
+                    content_rect: item.content_rect,
+                };
+                self.engine.render_prepared_to_target(&target, &mut item.encoder)?;
+                pending = Some(item);
+                return Ok(TickOutput::Direct);
             }
             let fixed = stepped || self.opts.fixed_step;
             match pending.as_mut() {
@@ -3282,6 +3371,13 @@ impl ApplicationHandler for App {
                     TickOutput::Skipped => {
                         self.present_skipped = self.present_skipped.saturating_add(1);
                     }
+                    TickOutput::Reused => {
+                        // Reuse: 本 tick 只推进 VM/逻辑/音频；不 acquire、不 render、
+                        // 不 submit/present、不 note_frame_presented。下游所有
+                        // `if !skip_present` 的门控照常跳过。
+                        skip_present = true;
+                        self.present_skipped = self.present_skipped.saturating_add(1);
+                    }
                 }
                 self.frames += 1;
                 // `WINDOW[NO=0 CAPTION=]` 的宿主动作:官方同时设置原生窗口标题。
@@ -3296,6 +3392,17 @@ impl ApplicationHandler for App {
                 }
                 if stepped {
                     self.stepper.after_tick();
+                }
+                if self.redraw_reuse_enabled
+                    && (self.frames <= 3 || self.frames % 600 == 0)
+                {
+                    host_line!(
+                        "[redraw] frame={} enabled=1 reused={} full={} last_skip_present={}",
+                        self.frames,
+                        self.redraw_gate.reused_frames(),
+                        self.redraw_gate.full_frames(),
+                        skip_present,
+                    );
                 }
             }
             Ok(Err(error)) => {
