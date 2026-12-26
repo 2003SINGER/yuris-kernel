@@ -54,6 +54,7 @@ pub mod layer;
 pub mod op;
 pub mod pass;
 pub mod path;
+pub mod redraw;
 pub mod scale;
 pub mod state;
 pub mod surface;
