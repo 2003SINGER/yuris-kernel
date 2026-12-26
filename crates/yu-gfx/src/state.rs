@@ -3652,13 +3652,9 @@ impl GfxState {
         // 数值、无相对偏移、目标已存在且为图像层时，语义等价于通用路径中
         // apply_layer_params 的 Y 分支 + refresh_status + note_emote_layer；
         // 任一条不满足就返回 false 走原路径。opt-in: X55_CG_FAST=1 先验证。
-        {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *ON.get_or_init(|| std::env::var_os("X55_CG_FAST").is_some())
-                && self.try_apply_cg_simple_fast(args)
-            {
-                return;
-            }
+        // 默认启用（cgfast2 六形态；已过 s04/s05/s10 与晚段回放 final 对拍）。
+        if self.try_apply_cg_simple_fast(args) {
+            return;
         }
         if self.try_apply_cg_lint_fast(args) {
             return;
