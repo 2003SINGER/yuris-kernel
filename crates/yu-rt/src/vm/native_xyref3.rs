@@ -348,11 +348,14 @@ impl Vm {
         if ty != ElemType::Int || dims.len() != 2 { return None; }
         Some((dims[0], dims[1]))
     }
+    #[inline]
     fn xy_int_2d_get(&self, id: u16, row: usize, col: usize) -> Option<i64> {
-        match self.store.read(at(id), &[row as i64, col as i64]) { Ok(Value::Int(v)) => Some(v), _ => None }
+        self.store
+            .read_indexed_int(at(id), &[row as i64, col as i64])
     }
+    #[inline]
     fn xy_int_at(&self, id: u16, index: i64) -> Option<i64> {
-        match self.store.read(at(id), &[index]) { Ok(Value::Int(v)) => Some(v), _ => None }
+        self.store.read_indexed_int(at(id), &[index])
     }
 
     fn xy_gather_inputs(&self, st: &ExecState, roles: &Xyref3Roles) -> Option<Xyref3Inputs> {
@@ -361,9 +364,11 @@ impl Vm {
             Some(_) => return None,
             None => 0,
         };
-        match self.read_var(st, at(roles.if_tail), &[]) {
-            Ok(Value::Int(_)) | Ok(Value::Float(_)) => {}
-            _ => return None,
+        if self.store.read_indexed_int(at(roles.if_tail), &[]).is_none() {
+            match self.read_var(st, at(roles.if_tail), &[]) {
+                Ok(Value::Int(_)) | Ok(Value::Float(_)) => {}
+                _ => return None,
+            }
         }
         if i < 0 { return None; }
         let iu = usize::try_from(i).ok()?;

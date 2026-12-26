@@ -445,6 +445,12 @@ impl Vm {
 
     #[inline]
     fn read_int_sys(&self, st: &ExecState, id: u16, indices: &[i64]) -> Option<i64> {
+        // Fast path: roles are all non-system @int variables. Direct Store
+        // indexed-int read avoids `read_var` → `Value` clone/diagnostic path;
+        // fall back to read_var for any system variable or unusual slot.
+        if let Some(v) = self.store.read_indexed_int(at(id), indices) {
+            return Some(v);
+        }
         match self.read_var(st, at(id), indices) {
             Ok(Value::Int(v)) => Some(v),
             _ => None,
@@ -461,17 +467,14 @@ impl Vm {
         if ty != ElemType::Int || dims.len() != 1 { return None; }
         Some(dims[0])
     }
+    #[inline]
     fn int_at(&self, id: u16, index: i64) -> Option<i64> {
-        match self.store.read(at(id), &[index]) {
-            Ok(Value::Int(v)) => Some(v),
-            _ => None,
-        }
+        self.store.read_indexed_int(at(id), &[index])
     }
+    #[inline]
     fn int_2d_get(&self, id: u16, row: usize, col: usize) -> Option<i64> {
-        match self.store.read(at(id), &[row as i64, col as i64]) {
-            Ok(Value::Int(v)) => Some(v),
-            _ => None,
-        }
+        self.store
+            .read_indexed_int(at(id), &[row as i64, col as i64])
     }
     fn set_int_scalar(&mut self, id: u16, v: i64) -> bool {
         self.store.write_scalar_int(at(id), v)

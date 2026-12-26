@@ -4082,7 +4082,6 @@ impl Vm {
             }
         });
         let profile_started = profile_started.flatten();
-        crate::vm::probe_native_entry(st.script_id, cmd.pc);
         if self.try_native_keycheck_entry(st, st.script_id, cmd.pc) {
             return Ok(StepOutcome::Continue);
         }
