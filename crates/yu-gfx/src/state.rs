@@ -3577,7 +3577,43 @@ impl GfxState {
         true
     }
 
+    /// `CG[ID,Y]` 常见形态快路径（opt-in 验证）：语义见 apply_layer_params
+    /// 的 Y 分支；失败一律 false 回退通用路径。
+    fn try_apply_cg_id_y_fast(&mut self, args: &[ArgValue]) -> bool {
+        if args.len() != 2 { return false; }
+        let Some(n0) = self.cg_names.get(usize::from(args[0].slot)).and_then(|x| x.as_deref()) else { return false; };
+        let Some(n1) = self.cg_names.get(usize::from(args[1].slot)).and_then(|x| x.as_deref()) else { return false; };
+        if n0 != "ID" || n1 != "Y" { return false; }
+        if args[0].offset || args[1].offset { return false; }
+        let Value::Str(id) = &args[0].value else { return false; };
+        if id.is_empty() || id.ends_with(b"/") { return false; }
+        let Some(v) = EngineValue::from_value(&args[1].value).as_f64() else { return false; };
+        let parsed = path::normalize(id, None, false);
+        let Some(node) = self.nodes.get_mut(&parsed.path) else { return false; };
+        if node.layer.is_group() { return false; }
+        {
+            let layer = Arc::make_mut(&mut node.layer);
+            layer.transform.y = v;
+            layer.param_status = LayerStatus::Executable;
+            layer.refresh_status();
+        }
+        self.note_emote_layer(&parsed.path);
+        true
+    }
+
     fn apply_cg_inner(&mut self, args: &[ArgValue]) {
+        // X55 P2: CG[ID,Y] 占晚段/常态 CG 的 ~79%（cgshape）。仅 ID(字符串)+Y
+        // 数值、无相对偏移、目标已存在且为图像层时，语义等价于通用路径中
+        // apply_layer_params 的 Y 分支 + refresh_status + note_emote_layer；
+        // 任一条不满足就返回 false 走原路径。opt-in: X55_CG_FAST=1 先验证。
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ON.get_or_init(|| std::env::var_os("X55_CG_FAST").is_some())
+                && self.try_apply_cg_id_y_fast(args)
+            {
+                return;
+            }
+        }
         if self.try_apply_cg_lint_fast(args) {
             return;
         }
