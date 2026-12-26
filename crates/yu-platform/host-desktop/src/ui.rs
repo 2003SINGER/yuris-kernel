@@ -48,7 +48,9 @@ impl DebugPanels {
     pub const MAIN: Self = Self(1 << 0);
     pub const GRAPH: Self = Self(1 << 1);
     pub const STEPPER: Self = Self(1 << 2);
-    pub const ALL: Self = Self(0b111);
+    /// 右上角极简实时 FPS 数字（无曲线、无窗口；给真机手测用）。
+    pub const FPS: Self = Self(1 << 3);
+    pub const ALL: Self = Self(0b1111);
 
     pub const fn bits(self) -> u8 {
         self.0
@@ -94,11 +96,12 @@ impl DebugPanels {
                 "all" | "on" | "true" => mask = mask.union(Self::ALL),
                 "none" | "off" | "false" | "0" => {}
                 "main" | "diag" | "debug" | "1" => mask = mask.union(Self::MAIN),
-                "graph" | "render" | "fps" | "2" => mask = mask.union(Self::GRAPH),
+                "graph" | "render" | "2" => mask = mask.union(Self::GRAPH),
                 "stepper" | "step" | "3" => mask = mask.union(Self::STEPPER),
+                "fps" | "hud" | "fpshud" | "4" => mask = mask.union(Self::FPS),
                 other => {
                     return Err(format!(
-                        "未知面板 `{other}`(可选 all|none|main|graph|stepper 或 1/2/3)"
+                        "未知面板 `{other}`(可选 all|none|main|graph|stepper|fps 或 1/2/3/4)"
                     ));
                 }
             }
@@ -129,6 +132,39 @@ fn fps_color(fps: f32) -> Color32 {
     } else {
         GRAPH_RED
     }
+}
+
+/// 右上角极简实时 FPS 数字（只画一行 `NN FPS`，不画曲线/窗口）。
+///
+/// 颜色沿用曲线的 FPS 分级（≥55 绿 / ≥30 黄 / 其余红）；预热中显示 `-- FPS`。
+/// 这是给真机手测的轻量 HUD；和 graph 面板一样属于 egui 可见层，显示期间
+/// Reuse 自动让位（F1 隐藏后恢复）。
+pub fn fps_hud(ctx: &egui::Context, fps: f32) {
+    let (text, color) = if fps > 0.0 {
+        (format!("{fps:.0} FPS"), fps_color(fps))
+    } else {
+        ("-- FPS".to_string(), Color32::from_rgb(230, 230, 230))
+    };
+    egui::Area::new(egui::Id::new("yu-fps-hud"))
+        .anchor(egui::Align2::RIGHT_TOP, [-10.0, 8.0])
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 150))
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    // 横排强制同一行，避免 Area 初始宽度把 "59 FPS" 折成两行。
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(text)
+                                .color(color)
+                                .strong()
+                                .size(22.0)
+                                .monospace(),
+                        );
+                    });
+                });
+        });
 }
 
 /// 保留 RGB、换掉 alpha(面积渐变从线色渐隐到全透明)。
@@ -1582,6 +1618,9 @@ mod tests {
         assert_eq!(DebugPanels::parse("main").unwrap(), DebugPanels::MAIN);
         assert_eq!(DebugPanels::parse("graph").unwrap(), DebugPanels::GRAPH);
         assert_eq!(DebugPanels::parse("stepper").unwrap(), DebugPanels::STEPPER);
+        assert_eq!(DebugPanels::parse("fps").unwrap(), DebugPanels::FPS);
+        assert_eq!(DebugPanels::parse("hud").unwrap(), DebugPanels::FPS);
+        assert_eq!(DebugPanels::parse("4").unwrap(), DebugPanels::FPS);
         assert_eq!(DebugPanels::parse("1").unwrap(), DebugPanels::MAIN);
         assert_eq!(DebugPanels::parse("2").unwrap(), DebugPanels::GRAPH);
         assert_eq!(DebugPanels::parse("3").unwrap(), DebugPanels::STEPPER);

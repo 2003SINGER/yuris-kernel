@@ -1999,6 +1999,9 @@ impl App {
                 &self.fps_samples,
             );
         }
+        if panels.contains(ui::DebugPanels::FPS) {
+            ui::fps_hud(ctx, self.fps_now());
+        }
         if panels.contains(ui::DebugPanels::STEPPER) {
             // 步进器面板:读数来自 snapshot.stepper(或主面板隐藏时自建),
             // 动作/编辑值在闭包外回写。
