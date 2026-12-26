@@ -345,7 +345,44 @@ pub fn apply_blur_v(texture: &mut Texture, radius: i64, alpha_aware: bool) {
 /// alpha 再垂直平均。`FUN_00434b7c`(BLUR6)的 `flag=1` 分支逐行同式
 /// ⇒ 对话阴影层就是这样变成「黑底 + 模糊 alpha」的。
 pub fn apply_blur_alpha_mask(texture: &mut Texture, radius: i64) {
+    // Opt-in cost audit for the BLUR5-vs-GPU-port decision.  Default off;
+    // environment is checked once and adds no branch cost to normal runs
+    // beyond a relaxed atomic load.  Never changes pixel behaviour.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("X55_BLUR5_STATS").is_some()) {
+        blur_two_pass(texture, radius, BlurChannels::AlphaMask);
+        return;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static MAX_NS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_PX: AtomicU64 = AtomicU64::new(0);
+    let t0 = std::time::Instant::now();
+    let pixels = u64::from(texture.width) * u64::from(texture.height);
     blur_two_pass(texture, radius, BlurChannels::AlphaMask);
+    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let c = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
+    TOTAL_PX.fetch_add(pixels, Ordering::Relaxed);
+    MAX_NS.fetch_max(ns, Ordering::Relaxed);
+    if c <= 3 || c % 30 == 0 {
+        let n = CALLS.load(Ordering::Relaxed).max(1);
+        let tot = TOTAL_NS.load(Ordering::Relaxed);
+        eprintln!(
+            "[x55-blur5] calls={} last_ms={:.2} avg_ms={:.2} max_ms={:.2} total_ms={:.1} last_px={} avg_px={} last_wh={}x{} radius={}",
+            c,
+            ns as f64 / 1e6,
+            tot as f64 / 1e6 / n as f64,
+            MAX_NS.load(Ordering::Relaxed) as f64 / 1e6,
+            tot as f64 / 1e6,
+            pixels,
+            TOTAL_PX.load(Ordering::Relaxed) / n,
+            texture.width,
+            texture.height,
+            radius,
+        );
+    }
 }
 
 // ---------------------------------------------------------------- 扩散/旋涡/拉斯特
