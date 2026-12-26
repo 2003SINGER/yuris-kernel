@@ -1040,13 +1040,17 @@ struct App {
     pacer: pacer::FramePacer,
     /// 实际跳过呈现的 tick 数(统计/调试面板)。
     present_skipped: u64,
-    /// X55 P2 Reuse opt-in (`X55_REDRAW=reuse`): 静态帧签名相同则 live 跳过
-    /// acquire/render/present（VM/音频照常推进）。默认 off。
+    /// X55 P2 Reuse: 静态帧签名相同则 live 跳过 acquire/render/present
+    /// （VM/音频照常推进）。默认 on；`X55_REDRAW=off|0|false|no` 可关闭。
     redraw_reuse_enabled: bool,
     /// Reuse 判定状态（纯逻辑 `yu_gfx::redraw::ReuseGate`）。
     redraw_gate: yu_gfx::redraw::ReuseGate,
     /// 本 tick 前是否收到非 Redraw 事件（输入/窗口变化）→ 强制全量。
     redraw_forced: bool,
+    /// Reuse 签名计算耗时累计/峰值/次数（微秒，诊断用；含复用帧与全量帧）。
+    redraw_sig_us_sum: u64,
+    redraw_sig_us_max: u64,
+    redraw_sig_calls: u64,
     /// 最近一次实时节拍判定(fps/skip/lag 统计)。
     last_pace: Option<(u32, bool, pacer::PaceStep)>,
     /// `--step-to`:还要推进到的逻辑帧(`None` = 没有待办)。
@@ -1234,12 +1238,15 @@ impl App {
             stepper: step,
             pacer: pacer::FramePacer::default(),
             present_skipped: 0,
-            redraw_reuse_enabled: matches!(
+            redraw_reuse_enabled: !matches!(
                 std::env::var("X55_REDRAW").ok().as_deref(),
-                Some("reuse" | "1" | "on" | "true" | "yes")
+                Some("0" | "off" | "false" | "no")
             ),
             redraw_gate: yu_gfx::redraw::ReuseGate::new(),
             redraw_forced: false,
+            redraw_sig_us_sum: 0,
+            redraw_sig_us_max: 0,
+            redraw_sig_calls: 0,
             last_pace: None,
             step_to,
             dump_layers_at: std::env::var("YU_DUMP_LAYERS_AT")
@@ -3295,7 +3302,13 @@ impl ApplicationHandler for App {
             if reuse_requested {
                 // 阶段 A: VM/事件/逻辑帧/frame 构建，不渲染。
                 self.engine.tick_realtime_skip_render()?;
-                let reuse = match self.engine.last_frame_signature() {
+                let sig_started = Instant::now();
+                let signature = self.engine.last_frame_signature();
+                let sig_us = sig_started.elapsed().as_micros() as u64;
+                self.redraw_sig_us_sum = self.redraw_sig_us_sum.saturating_add(sig_us);
+                self.redraw_sig_us_max = self.redraw_sig_us_max.max(sig_us);
+                self.redraw_sig_calls = self.redraw_sig_calls.saturating_add(1);
+                let reuse = match signature {
                     Some(sig) => self.redraw_gate.decide(true, false, sig),
                     None => {
                         self.redraw_gate.reset();
@@ -3396,12 +3409,19 @@ impl ApplicationHandler for App {
                 if self.redraw_reuse_enabled
                     && (self.frames <= 3 || self.frames % 600 == 0)
                 {
+                    let sig_avg_us = if self.redraw_sig_calls > 0 {
+                        self.redraw_sig_us_sum as f64 / self.redraw_sig_calls as f64
+                    } else {
+                        0.0
+                    };
                     host_line!(
-                        "[redraw] frame={} enabled=1 reused={} full={} last_skip_present={}",
+                        "[redraw] frame={} enabled=1 reused={} full={} last_skip_present={} sig_avg_us={:.0} sig_max_us={}",
                         self.frames,
                         self.redraw_gate.reused_frames(),
                         self.redraw_gate.full_frames(),
                         skip_present,
+                        sig_avg_us,
+                        self.redraw_sig_us_max,
                     );
                 }
             }

@@ -19,6 +19,7 @@
 //! 游戏把新像素写进同元数据层表面），因此上机前必须做截图对比验证。
 
 use crate::frame::CompositorFrame;
+use std::fmt::Write as _;
 
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -33,13 +34,14 @@ fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn hash_debug<T: std::fmt::Debug>(hash: u64, value: &T) -> u64 {
+fn hash_debug<T: std::fmt::Debug>(hash: u64, value: &T, buf: &mut String) -> u64 {
     let mut h = hash;
     // Domain tag: Debug string boundaries are not unambiguous by themselves;
     // include a length prefix around each field group.
-    let s = format!("{value:?}");
-    h = fnv1a(h, &(s.len() as u64).to_le_bytes());
-    fnv1a(h, s.as_bytes())
+    buf.clear();
+    write!(buf, "{value:?}").expect("writing to String cannot fail");
+    h = fnv1a(h, &(buf.len() as u64).to_le_bytes());
+    fnv1a(h, buf.as_bytes())
 }
 
 /// Stable signature of everything in the frame that can affect screen pixels.
@@ -50,17 +52,18 @@ fn hash_debug<T: std::fmt::Debug>(hash: u64, value: &T) -> u64 {
 /// `passes` includes group offscreen passes and the screen pass in order.
 pub fn compositor_signature(frame: &CompositorFrame) -> u64 {
     let mut h = FNV1A_OFFSET;
-    h = hash_debug(h, &frame.viewport.width);
-    h = hash_debug(h, &frame.viewport.height);
-    h = hash_debug(h, &frame.dx_mode);
-    h = hash_debug(h, &frame.clear);
-    h = hash_debug(h, &frame.color_space);
-    h = hash_debug(h, &frame.filter);
-    h = hash_debug(h, &frame.image_probe_order);
-    h = hash_debug(h, &frame.windows);
-    h = hash_debug(h, &frame.passes);
-    h = hash_debug(h, &frame.text);
-    h = hash_debug(h, &frame.text_layout);
+    let mut buf = String::new();
+    h = hash_debug(h, &frame.viewport.width, &mut buf);
+    h = hash_debug(h, &frame.viewport.height, &mut buf);
+    h = hash_debug(h, &frame.dx_mode, &mut buf);
+    h = hash_debug(h, &frame.clear, &mut buf);
+    h = hash_debug(h, &frame.color_space, &mut buf);
+    h = hash_debug(h, &frame.filter, &mut buf);
+    h = hash_debug(h, &frame.image_probe_order, &mut buf);
+    h = hash_debug(h, &frame.windows, &mut buf);
+    h = hash_debug(h, &frame.passes, &mut buf);
+    h = hash_debug(h, &frame.text, &mut buf);
+    h = hash_debug(h, &frame.text_layout, &mut buf);
     h
 }
 
