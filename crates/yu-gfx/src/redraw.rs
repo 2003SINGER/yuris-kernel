@@ -19,11 +19,6 @@
 //! 游戏把新像素写进同元数据层表面），因此上机前必须做截图对比验证。
 
 use crate::frame::CompositorFrame;
-use crate::group::GroupDraw;
-use crate::layer::Layer;
-use crate::op::Op;
-use crate::pass::Pass;
-use crate::transition::TransitionDraw;
 use std::fmt::Write as _;
 
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -49,125 +44,245 @@ fn hash_debug<T: std::fmt::Debug>(hash: u64, value: &T, buf: &mut String) -> u64
     fnv1a(h, buf.as_bytes())
 }
 
-// --- 紧凑签名视图 ---
+// --- 紧凑签名：直接字段哈希（替代 passes 的 Debug 文本） ---
 //
-// `Layer` 的 Debug 会展开 `extra`（已识别但未解释/非视觉的参数表，例如
-// LINT/TSX 原始值）。renderer 从不读取 `extra`（见 yu-render/wgpu 里没有
-// `.extra` 访问），它不影响最终像素；其余字段全部保留。这样在不改变
-// “同签名 ⇒ 同显示契约”的前提下，避免每帧格式化/哈希庞大的非视觉表。
-// GroupDraw / TransitionDraw 自定义 Debug：把内部 layer 换成 SigLayer，
-// 其余 op 专属字段（offscreen/from/to/fade/t/...）逐项保留。
-struct SigLayer<'a>(&'a Layer);
+// 原实现把每个 Pass/Op/Arc<Layer> 用 Debug 格式化成文本再 FNV；X55 实测
+// passes 占签名总耗时约 95%（其余 windows/clear 等约 20µs）。这里直接按
+// 字段写入 FNV，省掉格式化与临时字符串。包含 Layer 的全部字段（含顺序/
+// 资源/变换/过渡/状态）**除 `extra`**：`extra` 是“已识别但未解释/非视觉”
+// 参数留档，renderer 从不读取（yu-render/wgpu 无 `.extra` 访问），不影响
+// 像素；这与 Fast5 的 Reuse 判定口径一致。Op/Pass 的所有字段逐项保留。
 
-impl std::fmt::Debug for SigLayer<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let l = self.0;
-        f.debug_struct("Layer")
-            .field("id", &l.id)
-            .field("seq", &l.seq)
-            .field("z", &l.z)
-            .field("alpha", &l.alpha)
-            .field("blend", &l.blend)
-            .field("visible", &l.visible)
-            .field("emote", &l.emote)
-            .field("kind", &l.kind)
-            .field("texture", &l.texture)
-            .field("display_rect", &l.display_rect)
-            .field("fill", &l.fill)
-            .field("parts", &l.parts)
-            .field("transform", &l.transform)
-            .field("mask", &l.mask)
-            .field("transition", &l.transition)
-            .field("clip", &l.clip)
-            .field("tex", &l.tex)
-            .field("alpha_aware", &l.alpha_aware)
-            .field("movie", &l.movie)
-            .field("status", &l.status)
-            .field("texture_status", &l.texture_status)
-            .field("param_status", &l.param_status)
-            .finish()
+#[inline]
+fn h_u8(h: u64, v: u8) -> u64 {
+    fnv1a(h, &[v])
+}
+#[inline]
+fn h_bool(h: u64, v: bool) -> u64 {
+    h_u8(h, u8::from(v))
+}
+#[inline]
+fn h_u16(h: u64, v: u16) -> u64 {
+    fnv1a(h, &v.to_le_bytes())
+}
+#[inline]
+fn h_i16(h: u64, v: i16) -> u64 {
+    fnv1a(h, &v.to_le_bytes())
+}
+#[inline]
+fn h_u32(h: u64, v: u32) -> u64 {
+    fnv1a(h, &v.to_le_bytes())
+}
+#[inline]
+fn h_i32(h: u64, v: i32) -> u64 {
+    fnv1a(h, &v.to_le_bytes())
+}
+#[inline]
+fn h_u64(h: u64, v: u64) -> u64 {
+    fnv1a(h, &v.to_le_bytes())
+}
+#[inline]
+fn h_i64(h: u64, v: i64) -> u64 {
+    fnv1a(h, &v.to_le_bytes())
+}
+#[inline]
+fn h_f64(h: u64, v: f64) -> u64 {
+    h_u64(h, v.to_bits())
+}
+#[inline]
+fn h_bytes(h: u64, b: &[u8]) -> u64 {
+    fnv1a(h_u64(h, b.len() as u64), b)
+}
+#[inline]
+fn h_str(h: u64, s: &str) -> u64 {
+    h_bytes(h, s.as_bytes())
+}
+#[inline]
+fn h_layer_id(h: u64, id: &crate::layer::LayerId) -> u64 {
+    h_bytes(h, id.as_bytes())
+}
+#[inline]
+fn h_opt_layer_id(h: u64, o: &Option<crate::layer::LayerId>) -> u64 {
+    match o {
+        None => h_u8(h, 0),
+        Some(v) => h_layer_id(h_u8(h, 1), v),
     }
 }
-
-struct SigGroup<'a>(&'a GroupDraw);
-
-impl std::fmt::Debug for SigGroup<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GroupDraw")
-            .field("layer", &SigLayer(&self.0.layer))
-            .field("offscreen", &self.0.offscreen)
-            .finish()
+#[inline]
+fn h_opt_bytes(h: u64, o: &Option<Vec<u8>>) -> u64 {
+    match o {
+        None => h_u8(h, 0),
+        Some(v) => h_bytes(h_u8(h, 1), v),
     }
 }
-
-struct SigTransition<'a>(&'a TransitionDraw);
-
-impl std::fmt::Debug for SigTransition<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let t = self.0;
-        f.debug_struct("TransitionDraw")
-            .field("layer", &SigLayer(&t.layer))
-            .field("from", &t.from)
-            .field("to", &t.to)
-            .field("to_base", &t.to_base)
-            .field("fade", &t.fade)
-            .field("t", &t.t)
-            .field("ta", &t.ta)
-            .field("tid", &t.tid)
-            .field("from_layer", &t.from_layer)
-            .field("to_layer", &t.to_layer)
-            .field("mask_transform", &t.mask_transform)
-            .finish()
+#[inline]
+fn h_size_opt(h: u64, o: &Option<crate::layer::SizeU32>) -> u64 {
+    match o {
+        None => h_u8(h, 0),
+        Some(s) => h_u32(h_u32(h_u8(h, 1), s.width), s.height),
     }
 }
-
-struct SigOp<'a>(&'a Op);
-
-impl std::fmt::Debug for SigOp<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Op::Layer(layer) => f.debug_tuple("Layer").field(&SigLayer(layer)).finish(),
-            Op::Group(group) => f.debug_tuple("Group").field(&SigGroup(group)).finish(),
-            Op::Transition(t) => f.debug_tuple("Transition").field(&SigTransition(t)).finish(),
+#[inline]
+fn h_status(h: u64, s: crate::layer::LayerStatus) -> u64 {
+    match s {
+        crate::layer::LayerStatus::Executable => h_u8(h, 0),
+        crate::layer::LayerStatus::Unimplemented(why) => h_str(h_u8(h, 1), why),
+    }
+}
+#[inline]
+fn h_texture(h: u64, t: &crate::layer::TextureRef) -> u64 {
+    use crate::layer::TextureRef;
+    match t {
+        TextureRef::Asset(bytes) => h_bytes(h_u8(h, 1), bytes),
+        TextureRef::SolidBlack1x1 => h_u8(h, 2),
+        TextureRef::Offscreen(id) => h_layer_id(h_u8(h, 3), id),
+        TextureRef::Snapshot(id) => h_u64(h_u8(h, 4), id.0),
+        TextureRef::Movie { asset, frame } => h_u32(h_bytes(h_u8(h, 5), asset), *frame),
+        TextureRef::None => h_u8(h, 6),
+    }
+}
+#[inline]
+fn h_opt_texture(h: u64, o: &Option<crate::layer::TextureRef>) -> u64 {
+    match o {
+        None => h_u8(h, 0),
+        Some(t) => h_texture(h_u8(h, 1), t),
+    }
+}
+#[inline]
+fn h_opt_u64(h: u64, o: Option<u64>) -> u64 {
+    match o {
+        None => h_u8(h, 0),
+        Some(v) => h_u64(h_u8(h, 1), v),
+    }
+}
+#[inline]
+fn h_opt_i64(h: u64, o: Option<i64>) -> u64 {
+    match o {
+        None => h_u8(h, 0),
+        Some(v) => h_i64(h_u8(h, 1), v),
+    }
+}
+fn h_parts(h: u64, parts: &[crate::layer::Part]) -> u64 {
+    let mut h = h_u64(h, parts.len() as u64);
+    for p in parts {
+        h = h_texture(h, &p.texture);
+        h = h_u64(h, p.raw.len() as u64);
+        for v in &p.raw {
+            h = h_i32(h, *v);
+        }
+    }
+    h
+}
+fn h_transition_opt(h: u64, o: &Option<crate::layer::Transition>) -> u64 {
+    let Some(t) = o else { return h_u8(h, 0) };
+    let mut h = h_u8(h, 1);
+    h = h_i16(h, t.t);
+    h = h_i16(h, t.ta);
+    h = h_opt_layer_id(h, &t.tid);
+    h = h_opt_bytes(h, &t.tid_raw);
+    h = h_opt_i64(h, t.tid_no);
+    h
+}
+fn h_movie_opt(h: u64, o: &Option<crate::layer::MovieState>) -> u64 {
+    let Some(m) = o else { return h_u8(h, 0) };
+    let mut h = h_u8(h, 1);
+    h = h_bytes(h, &m.asset);
+    h = h_u32(h, m.info.frames);
+    h = h_u32(h, m.info.width);
+    h = h_u32(h, m.info.height);
+    h = h_u32(h, m.info.fps);
+    h = h_bool(h, m.info.has_alpha);
+    h = h_u32(h, m.frame);
+    h
+}
+fn h_layer(h: u64, l: &crate::layer::Layer) -> u64 {
+    use crate::layer::LayerKind;
+    let mut h = h_u8(h, 0x4c); // 'L'
+    h = h_layer_id(h, &l.id);
+    h = h_u64(h, l.seq);
+    h = h_i64(h, l.z);
+    h = h_i16(h, l.alpha);
+    h = h_u8(h, l.blend as u8);
+    h = h_bool(h, l.visible);
+    h = h_bool(h, l.emote);
+    h = match &l.kind {
+        LayerKind::Image { size } => h_size_opt(h_u8(h, 1), size),
+        LayerKind::Group { size } => h_size_opt(h_u8(h, 2), size),
+    };
+    h = h_texture(h, &l.texture);
+    h = match &l.display_rect {
+        None => h_u8(h, 0),
+        Some(id) => h_u64(h_u8(h, 1), id.0),
+    };
+    h = match &l.fill {
+        None => h_u8(h, 0),
+        Some(px) => h_bytes(h_u8(h, 1), px),
+    };
+    h = h_parts(h, &l.parts);
+    // Transform
+    h = h_f64(h, l.transform.x);
+    h = h_f64(h, l.transform.y);
+    let a = &l.transform.affine;
+    for v in [a.bx, a.by, a.cx, a.cy, a.rx, a.ry, a.rz, a.ex, a.ey, a.ez] {
+        h = h_f64(h, v);
+    }
+    h = h_i32(h, a.sd);
+    h = h_i32(h, a.md);
+    h = fnv1a(h, &[a.qu as u8]);
+    h = h_i16(h, a.flags);
+    h = h_opt_layer_id(h, &l.mask);
+    h = h_transition_opt(h, &l.transition);
+    h = match &l.clip {
+        None => h_u8(h, 0),
+        Some(r) => h_i64(h_i64(h_i64(h_i64(h_u8(h, 1), r.x), r.y), r.width), r.height),
+    };
+    h = h_i64(h, l.tex);
+    h = h_bool(h, l.alpha_aware);
+    h = h_movie_opt(h, &l.movie);
+    h = h_status(h, l.status);
+    h = h_status(h, l.texture_status);
+    h = h_status(h, l.param_status);
+    h
+}
+fn h_op(h: u64, op: &crate::op::Op) -> u64 {
+    use crate::Op;
+        match op {
+        Op::Layer(l) => h_layer(h_u8(h, 1), l),
+        Op::Group(g) => {
+            let h = h_u8(h, 2);
+            let h = h_layer(h, &g.layer);
+            h_layer_id(h, &g.offscreen)
+        }
+        Op::Transition(t) => {
+            let mut h = h_u8(h, 3);
+            h = h_layer(h, &t.layer);
+            h = h_texture(h, &t.from);
+            h = h_opt_texture(h, &t.to);
+            h = h_opt_texture(h, &t.to_base);
+            h = h_f64(h, t.fade);
+            h = h_i16(h, t.t);
+            h = h_i16(h, t.ta);
+            h = h_opt_layer_id(h, &t.tid);
+            h = h_opt_layer_id(h, &t.from_layer);
+            h = h_opt_layer_id(h, &t.to_layer);
+            h = h_bool(h, t.mask_transform.reverse);
+            h = h_bool(h, t.mask_transform.flip_h);
+            h_bool(h, t.mask_transform.flip_v)
         }
     }
 }
-
-struct SigOps<'a>(&'a [Op]);
-
-impl std::fmt::Debug for SigOps<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut list = f.debug_list();
-        for op in self.0 {
-            list.entry(&SigOp(op));
+fn h_passes(h: u64, passes: &[crate::pass::Pass], buf: &mut String) -> u64 {
+    let mut h = h_u64(h, passes.len() as u64);
+    for p in passes {
+        h = h_u8(h, 0x50); // 'P'
+        h = hash_debug(h, &p.target, buf);
+        h = hash_debug(h, &p.clear, buf);
+        h = h_u64(h, p.ops.len() as u64);
+        for op in &p.ops {
+            h = h_op(h, op);
         }
-        list.finish()
     }
-}
-
-struct SigPass<'a>(&'a Pass);
-
-impl std::fmt::Debug for SigPass<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let p = self.0;
-        f.debug_struct("Pass")
-            .field("target", &p.target)
-            .field("ops", &SigOps(&p.ops))
-            .field("clear", &p.clear)
-            .finish()
-    }
-}
-
-struct SigPasses<'a>(&'a [Pass]);
-
-impl std::fmt::Debug for SigPasses<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut list = f.debug_list();
-        for p in self.0 {
-            list.entry(&SigPass(p));
-        }
-        list.finish()
-    }
+    h
 }
 
 /// Stable signature of everything in the frame that can affect screen pixels.
@@ -187,7 +302,7 @@ pub fn compositor_signature(frame: &CompositorFrame) -> u64 {
     h = hash_debug(h, &frame.filter, &mut buf);
     h = hash_debug(h, &frame.image_probe_order, &mut buf);
     h = hash_debug(h, &frame.windows, &mut buf);
-    h = hash_debug(h, &SigPasses(&frame.passes), &mut buf);
+    h = h_passes(h, &frame.passes, &mut buf);
     h = hash_debug(h, &frame.text, &mut buf);
     h = hash_debug(h, &frame.text_layout, &mut buf);
     h
