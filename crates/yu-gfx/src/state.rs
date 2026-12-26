@@ -3577,23 +3577,69 @@ impl GfxState {
         true
     }
 
-    /// `CG[ID,Y]` 常见形态快路径（opt-in 验证）：语义见 apply_layer_params
-    /// 的 Y 分支；失败一律 false 回退通用路径。
-    fn try_apply_cg_id_y_fast(&mut self, args: &[ArgValue]) -> bool {
-        if args.len() != 2 { return false; }
-        let Some(n0) = self.cg_names.get(usize::from(args[0].slot)).and_then(|x| x.as_deref()) else { return false; };
-        let Some(n1) = self.cg_names.get(usize::from(args[1].slot)).and_then(|x| x.as_deref()) else { return false; };
-        if n0 != "ID" || n1 != "Y" { return false; }
-        if args[0].offset || args[1].offset { return false; }
+    /// 常见纯标量 CG 形态快路径（opt-in 验证）：ID + Y / A / A,E / E / X,Y / LINT2。
+    /// 仅当目标已存在且为非组图像层、无相对偏移、参数类型/范围合法时执行与
+    /// apply_layer_params 对应的直接写字段；否则返回 false 走通用路径。
+    fn try_apply_cg_simple_fast(&mut self, args: &[ArgValue]) -> bool {
+        if args.len() < 2 || args.len() > 3 { return false; }
+        let mut names = [""; 3];
+        for i in 0..args.len() {
+            let Some(n) = self.cg_names.get(usize::from(args[i].slot)).and_then(|x| x.as_deref()) else { return false; };
+            names[i] = n;
+        }
+        if names[0] != "ID" { return false; }
+        if args.iter().any(|a| a.offset) { return false; }
         let Value::Str(id) = &args[0].value else { return false; };
         if id.is_empty() || id.ends_with(b"/") { return false; }
-        let Some(v) = EngineValue::from_value(&args[1].value).as_f64() else { return false; };
+        let shape: u8 = match &names[..args.len()] {
+            ["ID", "Y"] => 1,
+            ["ID", "A"] => 2,
+            ["ID", "A", "E"] => 3,
+            ["ID", "E"] => 4,
+            ["ID", "X", "Y"] => 5,
+            ["ID", "LINT2"] => 6,
+            _ => 0,
+        };
+        if shape == 0 { return false; }
+        let ev = |i: usize| EngineValue::from_value(&args[i].value);
+        // validate all before mutating
+        let (mut v1, mut v2) = (0.0f64, 0i64);
+        match shape {
+            1 => { let Some(y) = ev(1).as_f64() else { return false; }; v1 = y; }
+            2 => { let Some(a) = ev(1).as_int() else { return false; }; if i16::try_from(a).is_err() { return false; } v2 = a; }
+            3 => {
+                let Some(a) = ev(1).as_int() else { return false; };
+                let Some(e) = ev(2).as_int() else { return false; };
+                if i16::try_from(a).is_err() { return false; }
+                v1 = a as f64; v2 = e;
+            }
+            4 => { let Some(e) = ev(1).as_int() else { return false; }; v2 = e; }
+            5 => {
+                let Some(x) = ev(1).as_f64() else { return false; };
+                let Some(y) = ev(2).as_f64() else { return false; };
+                v1 = x; v2 = y.to_bits() as i64;
+            }
+            6 => { let Some(n) = ev(1).as_int() else { return false; }; v2 = n; }
+            _ => return false,
+        }
         let parsed = path::normalize(id, None, false);
         let Some(node) = self.nodes.get_mut(&parsed.path) else { return false; };
         if node.layer.is_group() { return false; }
         {
             let layer = Arc::make_mut(&mut node.layer);
-            layer.transform.y = v;
+            match shape {
+                1 => layer.transform.y = v1,
+                2 => layer.alpha = v2 as i16,
+                3 => { layer.alpha = v1 as i16; layer.visible = v2 != 0; }
+                4 => layer.visible = v2 != 0,
+                5 => { layer.transform.x = v1; layer.transform.y = f64::from_bits(v2 as u64); }
+                6 => {
+                    let e = EngineValue::Int(v2);
+                    let key = std::rc::Rc::<str>::from("LINT2");
+                    if layer.extra.get(&*key) != Some(&e) { layer.extra.insert(key, e); }
+                }
+                _ => return false,
+            }
             layer.param_status = LayerStatus::Executable;
             layer.refresh_status();
         }
@@ -3609,7 +3655,7 @@ impl GfxState {
         {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *ON.get_or_init(|| std::env::var_os("X55_CG_FAST").is_some())
-                && self.try_apply_cg_id_y_fast(args)
+                && self.try_apply_cg_simple_fast(args)
             {
                 return;
             }
