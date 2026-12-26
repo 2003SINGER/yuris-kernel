@@ -423,3 +423,159 @@ mod tests {
         assert!(!g.decide(true, false, 10));
     }
 }
+
+#[cfg(test)]
+mod direct_hash_tests {
+    use super::compositor_signature;
+    use crate::frame::{CompositorFrame, Viewport};
+    use crate::layer::{
+        BlendMode, CopyId, Layer, LayerId, LayerKind, LayerStatus, MovieState, Part, RectI,
+        SizeU32, TextureRef, Transform, Transition,
+    };
+    use crate::op::Op;
+    use crate::pass::{Pass, PassTarget};
+    use std::sync::Arc;
+    use yu_rt::event::MovieInfo;
+
+    fn base_layer() -> Layer {
+        Layer {
+            id: LayerId::new(b":/W0/T".to_vec()),
+            seq: 1,
+            z: 0,
+            alpha: 255,
+            blend: BlendMode::Normal,
+            visible: true,
+            emote: false,
+            kind: LayerKind::Image {
+                size: Some(SizeU32 { width: 10, height: 10 }),
+            },
+            texture: TextureRef::Asset(b"base.png".to_vec()),
+            display_rect: None,
+            fill: None,
+            parts: Vec::new(),
+            transform: Transform::default(),
+            mask: None,
+            transition: None,
+            clip: None,
+            tex: 0,
+            alpha_aware: false,
+            movie: None,
+            status: LayerStatus::Executable,
+            texture_status: LayerStatus::Executable,
+            param_status: LayerStatus::Executable,
+            extra: Default::default(),
+        }
+    }
+
+    fn sig(layer: Layer) -> u64 {
+        let mut f = CompositorFrame::new(7, Viewport::new(64, 64));
+        let mut p = Pass::new(PassTarget::Screen);
+        p.ops.push(Op::Layer(Arc::new(layer)));
+        f.passes.push(p);
+        compositor_signature(&f)
+    }
+
+    /// Direct field hashing must still change the signature when any visual
+    /// Layer field changes. (`extra` is intentionally excluded as non-visual.)
+    #[test]
+    fn direct_hash_tracks_visual_layer_fields() {
+        let base = base_layer();
+        let s0 = sig(base.clone());
+        let mut variants: Vec<(&str, Layer)> = Vec::new();
+        let mut l = base.clone();
+        l.id = LayerId::new(b":/W0/T2".to_vec());
+        variants.push(("id", l));
+        let mut l = base.clone();
+        l.seq = 2;
+        variants.push(("seq", l));
+        let mut l = base.clone();
+        l.z = -1;
+        variants.push(("z", l));
+        let mut l = base.clone();
+        l.alpha = 128;
+        variants.push(("alpha", l));
+        let mut l = base.clone();
+        l.blend = BlendMode::Add;
+        variants.push(("blend", l));
+        let mut l = base.clone();
+        l.visible = false;
+        variants.push(("visible", l));
+        let mut l = base.clone();
+        l.emote = true;
+        variants.push(("emote", l));
+        let mut l = base.clone();
+        l.kind = LayerKind::Image {
+            size: Some(SizeU32 { width: 11, height: 10 }),
+        };
+        variants.push(("kind.size", l));
+        let mut l = base.clone();
+        l.texture = TextureRef::Asset(b"other.png".to_vec());
+        variants.push(("texture", l));
+        let mut l = base.clone();
+        l.display_rect = Some(CopyId(7));
+        variants.push(("display_rect", l));
+        let mut l = base.clone();
+        l.fill = Some([1, 2, 3, 4]);
+        variants.push(("fill", l));
+        let mut l = base.clone();
+        l.parts.push(Part {
+            texture: TextureRef::Asset(b"part.png".to_vec()),
+            raw: vec![1, 2],
+        });
+        variants.push(("parts", l));
+        let mut l = base.clone();
+        l.transform.x = 1.5;
+        variants.push(("transform.x", l));
+        let mut l = base.clone();
+        l.transform.affine.bx = 10001.0;
+        variants.push(("affine.bx", l));
+        let mut l = base.clone();
+        l.transform.affine.flags = 1;
+        variants.push(("affine.flags", l));
+        let mut l = base.clone();
+        l.mask = Some(LayerId::new(b":/W0/M".to_vec()));
+        variants.push(("mask", l));
+        let mut l = base.clone();
+        l.transition = Some(Transition::default());
+        variants.push(("transition", l));
+        let mut l = base.clone();
+        l.clip = Some(RectI {
+            x: 1,
+            y: 2,
+            width: 3,
+            height: 4,
+        });
+        variants.push(("clip", l));
+        let mut l = base.clone();
+        l.tex = 1;
+        variants.push(("tex", l));
+        let mut l = base.clone();
+        l.alpha_aware = true;
+        variants.push(("alpha_aware", l));
+        let mut l = base.clone();
+        l.movie = Some(MovieState {
+            asset: b"m.avi".to_vec(),
+            info: MovieInfo {
+                frames: 10,
+                width: 320,
+                height: 240,
+                fps: 30,
+                has_alpha: true,
+            },
+            frame: 5,
+        });
+        variants.push(("movie", l));
+        let mut l = base.clone();
+        l.status = LayerStatus::Unimplemented("x");
+        variants.push(("status", l));
+        let mut l = base.clone();
+        l.texture_status = LayerStatus::Unimplemented("y");
+        variants.push(("texture_status", l));
+        let mut l = base.clone();
+        l.param_status = LayerStatus::Unimplemented("z");
+        variants.push(("param_status", l));
+        for (name, l) in variants {
+            assert_ne!(s0, sig(l), "field `{name}` did not affect signature");
+        }
+    }
+}
