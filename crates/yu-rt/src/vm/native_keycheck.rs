@@ -1,7 +1,7 @@
 //! X55 P2 pilot: native whole-function fast path for Fast5 `es.BT.KEYCHECK`
 //! (Summer v481).  Lifted pure plan/roles from our fast5 `vm/native.rs`;
 //! adapted to the official v2 VM store/input/Plan APIs.
-//! Opt-in: `X55_NATIVE_KEYCHECK=1`.  Only executes after whole-script and
+//! Enabled by default, disable with `X55_NATIVE_KEYCHECK=0`.  Only executes after whole-script and
 //! body FNV fingerprints match the registered Summer binding; otherwise the
 //! interpreter/Plan IR runs unchanged.
 

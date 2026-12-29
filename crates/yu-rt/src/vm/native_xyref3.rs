@@ -1,5 +1,5 @@
 //! X55 P2 pilot: native whole-function XYREF3 for Summer v481 (Fast5 logic,
-//! adapted to v2 API). Opt-in `X55_NATIVE_XYREF3=1`; fingerprint gated.
+//! adapted to v2 API). Enabled by default, disable with `X55_NATIVE_XYREF3=0`; fingerprint gated.
 
 use super::{ExecState, Vm};
 use crate::event::ArgValue;

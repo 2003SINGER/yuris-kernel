@@ -1,7 +1,7 @@
 //! X55 P2: native whole-function fast path for Fast5 `es.BT.MOUSECHECK`
 //! (Summer v481).  Ported from fast5 `vm/native.rs` roles/plan/gather to the
 //! official v2 VM store/input/Plan APIs.
-//! Opt-in: `X55_NATIVE_MOUSECHECK=1`.  Fingerprint gated (whole script + body).
+//! Enabled by default, disable with `X55_NATIVE_MOUSECHECK=0`.  Fingerprint gated (whole script + body).
 //! Every precheck/query failure falls back to the interpreter (returns false).
 
 use super::{ExecState, Vm};

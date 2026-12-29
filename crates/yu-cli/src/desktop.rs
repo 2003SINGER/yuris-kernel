@@ -443,7 +443,7 @@ fn usage() -> String {
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\
      \x20      [--step-frames N] [--capture-dir DIR] [--paused] [--step-to N] [--record]\n\
      \n\
-     \x20 --debug-ui[=PANELS] 启动即开调试面板(PANELS: all|none|main|graph|stepper,\n\
+     \x20 --debug-ui[=PANELS] 启动即开调试面板(PANELS: all|none|main|graph|stepper|fps,\n\
      \x20   逗号分隔或 1/2/3;缺省 all。F1 在上一组选择与全关间切换,面板内可再勾选)\n\
      \x20 --debug-ui 下帧步进器快捷键: F5 暂停/恢复 · F6 推进 N 帧 · F7 推进 1 帧\n\
      \x20 · F8 录制开关(自动暂停)· F9 抓取(环形缓冲落盘)\n\

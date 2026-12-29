@@ -1,22 +1,12 @@
-//! Fast5 风格静态画面复用（Reuse）的纯逻辑原型。
+//! Frame reuse decisions for the desktop host.
 //!
-//! 设计动机：Fast5 的 `YURIS_REDRAW=reuse` 用屏幕 draw 描述符签名判断
-//! “本帧画面与上一已呈现帧等价”，从而跳过 render/present（逻辑帧/VM/
-//! 音频照常推进）。v2 的桌面实时路径是 direct-to-swapchain，不能在
-//! acquire 之后才决定是否 present，所以这里先提供**纯函数**：
-//! - [`compositor_signature`]：对屏幕可见结果有影响的帧契约字段做稳定
-//!   签名（不依赖 `frame` 帧号/diagnostics/不可见层表）。
-//! - [`ReuseGate`]：根据签名/开关/强制全量状态决定本帧是否复用，并计数。
+//! The live host compares compositor signatures before acquiring a swapchain
+//! image. VM and audio work continue even when a presentation is skipped.
+//! Set `X55_REDRAW=off` to render every step for comparison.
 //!
-//! 尚未接入 host/engine 的实际跳帧（需要 X55 验证）；接入方案见
-//! `contrib/reports/V2-P2-REUSE-DESIGN.md`。本模块默认不被任何执行路径调用
-//! （无行为变化/无开销），只供单测与后续 opt-in 接入。
-//!
-//! 保守性：签名覆盖 *全部* pass（含 group 离屏 pass）以及 text/text_layout/
-//! windows/clear/viewport/filter；任何不确定状态由接入选定 `forced_full`。
-//! 当前实现用 Debug 文本哈希做原型，后续若接入应改为字段级哈希或结合
-//! surface revision；原型不保证“同签名必同像素”之外的异常状态（例如
-//! 游戏把新像素写进同元数据层表面），因此上机前必须做截图对比验证。
+//! Layer passes use field hashes. Some smaller frame fields still use
+//! debug formatting. A signature match is a heuristic, so the host must
+//! force a full redraw when the signature cannot capture a visual change.
 
 use crate::frame::CompositorFrame;
 use std::fmt::Write as _;
