@@ -6,6 +6,8 @@ This fork adapts [yuris-kernel](https://github.com/NotFaceGUI/yuris-kernel) for 
 
 [上游原始说明](README.upstream.md) · [Upstream English guide](README.en.md) · [测试数据与覆盖范围](https://github.com/2003SINGER/x55-galgame-platform/blob/fa3bea3/docs/ENGINE_RESULTS_20261229.md)
 
+**macOS 桌面试验版** · [构建 YU-RIS.app、存档路径与 Metal 回归测试](tools/macos/README.md)
+
 ## 选择版本
 
 | 入口 | 适用场景 |

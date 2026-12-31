@@ -1,0 +1,56 @@
+import AppKit
+import CryptoKit
+
+func chooseProject() -> URL? {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.activate(ignoringOtherApps: true)
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.prompt = "启动"
+    panel.message = "选择 YU-RIS 游戏根目录（包含 data 文件夹或资源包）"
+    return panel.runModal() == .OK ? panel.url : nil
+}
+
+func run(_ project: URL) throws {
+    let game = project.resolvingSymlinksInPath().standardizedFileURL
+    let support = try FileManager.default.url(for: .applicationSupportDirectory,
+        in: .userDomainMask, appropriateFor: nil, create: true)
+    let key = SHA256.hash(data: Data(game.path.utf8)).prefix(8)
+        .map { String(format: "%02x", $0) }.joined()
+    let home = support.appendingPathComponent("YU-RIS/\(game.lastPathComponent)-\(key)")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    let player = Process()
+    player.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/yu-cli")
+    player.currentDirectoryURL = home
+    player.environment = ProcessInfo.processInfo.environment.merging([
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+    ]) { _, new in new }
+    player.arguments = ["run", game.path, "--mode", "desktop", "--backend", "wgpu",
+        "--wgpu-backend", "metal", "--save-root", home.appendingPathComponent("save").path,
+        "--log-file", home.appendingPathComponent("player.jsonl").path]
+    NSApp?.hide(nil)
+    try player.run()
+    player.waitUntilExit()
+    if player.terminationStatus != 0 {
+        throw NSError(domain: "YU-RIS", code: Int(player.terminationStatus),
+            userInfo: [NSLocalizedDescriptionKey: "游戏运行失败（\(player.terminationStatus)）。请检查游戏目录和日志。\n\(home.path)/player.jsonl"])
+    }
+}
+
+let args = CommandLine.arguments
+let direct = args.count == 2 && args[1].hasPrefix("/")
+if let project = direct ? URL(fileURLWithPath: args[1]) : chooseProject() {
+    do {
+        try run(project)
+    } catch {
+        if direct { fputs("\(error.localizedDescription)\n", stderr) }
+        else {
+            NSApp.unhide(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            NSAlert(error: error).runModal()
+        }
+        exit(1)
+    }
+}
