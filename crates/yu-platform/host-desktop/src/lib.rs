@@ -851,18 +851,19 @@ impl Presenter {
         self.surface.configure(&self.device, &self.config);
     }
 
-    fn acquire(&mut self) -> Result<wgpu::SurfaceTexture, String> {
-        match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
-            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+    fn acquire(&mut self) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        use wgpu::CurrentSurfaceTexture as Surface;
+        let result = match self.surface.get_current_texture() {
+            Surface::Outdated | Surface::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                match self.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(frame)
-                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
-                    other => Err(format!("获取 surface 纹理失败: {other:?}")),
-                }
+                self.surface.get_current_texture()
             }
+            result => result,
+        };
+        match result {
+            Surface::Success(frame) | Surface::Suboptimal(frame) => Ok(Some(frame)),
+            // Metal may report occlusion before the first window becomes visible.
+            Surface::Occluded => Ok(None),
             other => Err(format!("获取 surface 纹理失败: {other:?}")),
         }
     }
@@ -1040,6 +1041,7 @@ struct App {
     pacer: pacer::FramePacer,
     /// 实际跳过呈现的 tick 数(统计/调试面板)。
     present_skipped: u64,
+    presents: u64,
     /// X55 P2 Reuse: 静态帧签名相同则 live 跳过 acquire/render/present
     /// （VM/音频照常推进）。默认 on；`X55_REDRAW=off|0|false|no` 可关闭。
     redraw_reuse_enabled: bool,
@@ -1238,6 +1240,7 @@ impl App {
             stepper: step,
             pacer: pacer::FramePacer::default(),
             present_skipped: 0,
+            presents: 0,
             redraw_reuse_enabled: !matches!(
                 std::env::var("X55_REDRAW").ok().as_deref(),
                 Some("0" | "off" | "false" | "no")
@@ -1584,7 +1587,9 @@ impl App {
             return Ok(None);
         };
         presenter.resize(width, height);
-        let frame = presenter.acquire()?;
+        let Some(frame) = presenter.acquire()? else {
+            return Ok(None);
+        };
         let (target_w, target_h) = (presenter.config.width, presenter.config.height);
         let view = frame
             .texture
@@ -1889,6 +1894,7 @@ impl App {
 
     /// 记录一次真实呈现(FPS 计量器只用呈现时间戳;skip tick 不调用)。
     fn note_frame_presented(&mut self) {
+        self.presents += 1;
         self.fps_meter.on_present(Instant::now());
     }
 
@@ -2630,11 +2636,12 @@ impl App {
             0.0
         };
         host_line!(
-            "yu-desktop: frames={} elapsed={elapsed:.2}s avg_fps={fps:.1} backend={} viewport={}x{}",
+            "yu-desktop: frames={} elapsed={elapsed:.2}s avg_fps={fps:.1} backend={} viewport={}x{} presents={}",
             self.frames,
             self.engine.backend(),
             self.viewport.0,
-            self.viewport.1
+            self.viewport.1,
+            self.presents
         );
         if let Some((composites, offscreen, snapshots)) = self.engine.gpu_resource_counts() {
             host_line!(
@@ -3325,9 +3332,9 @@ impl ApplicationHandler for App {
                 let mut item = match self.acquire_pending() {
                     Ok(Some(item)) => item,
                     Ok(None) => {
-                        return Err(yu_engine::Failure::runtime(
-                            "redraw reuse: acquire 返回空帧",
-                        ))
+                        // VM 已推进，但当前签名尚未上屏。恢复后必须重画。
+                        self.redraw_gate.reset();
+                        return Ok(TickOutput::Reused);
                     }
                     Err(error) => {
                         return Err(yu_engine::Failure::runtime(format!(
