@@ -112,6 +112,7 @@ pub enum GpuBackend {
     /// wgpu 默认后端集(`PRIMARY`:Windows DX12+Vulkan,macOS Metal)。
     Primary,
     Dx12,
+    Metal,
     Vulkan,
     /// GL / GLES(同一 `wgpu::Backends::GL` 位)。
     Gl,
@@ -122,19 +123,18 @@ pub enum GpuBackend {
 impl GpuBackend {
     /// 用户取值 → 接口(大小写不敏感、允许首尾空白)。
     ///
-    /// 取值集合 = 两个旧入口的**并集**,不新增别名:
-    /// CLI `--wgpu-backend`(旧 `YURIS_WGPU_BACKEND`)的 `dx12|d3d12|vulkan|gl|gles|primary|all`
-    /// 与 Android 配置的 `auto|gles|gl|vulkan`。
+    /// CLI 与移动端共用取值表。显式后端名只选择对应的图形接口。
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
             "primary" => Ok(Self::Primary),
             "dx12" | "d3d12" => Ok(Self::Dx12),
+            "metal" => Ok(Self::Metal),
             "vulkan" => Ok(Self::Vulkan),
             "gl" | "gles" => Ok(Self::Gl),
             "all" => Ok(Self::All),
             other => Err(format!(
-                "gpu_backend 只接受 auto|primary|dx12|vulkan|gl|gles|all,收到 `{other}`"
+                "gpu_backend 只接受 auto|primary|dx12|metal|vulkan|gl|gles|all,收到 `{other}`"
             )),
         }
     }
@@ -145,6 +145,7 @@ impl GpuBackend {
             Self::Auto => "auto",
             Self::Primary => "primary",
             Self::Dx12 => "dx12",
+            Self::Metal => "metal",
             Self::Vulkan => "vulkan",
             Self::Gl => "gl",
             Self::All => "all",
@@ -157,6 +158,7 @@ impl GpuBackend {
             Self::Auto => None,
             Self::Primary => Some(wgpu::Backends::PRIMARY),
             Self::Dx12 => Some(wgpu::Backends::DX12),
+            Self::Metal => Some(wgpu::Backends::METAL),
             Self::Vulkan => Some(wgpu::Backends::VULKAN),
             Self::Gl => Some(wgpu::Backends::GL),
             Self::All => Some(wgpu::Backends::all()),
@@ -520,6 +522,8 @@ fn backends_name(backends: wgpu::Backends) -> &'static str {
         "all"
     } else if backends == wgpu::Backends::DX12 {
         "dx12"
+    } else if backends == wgpu::Backends::METAL {
+        "metal"
     } else if backends == wgpu::Backends::VULKAN {
         "vulkan"
     } else if backends == wgpu::Backends::GL {
@@ -548,8 +552,15 @@ mod tests {
     }
 
     #[test]
+    fn explicit_metal_has_no_fallback() {
+        let backend = GpuBackend::parse(" Metal ").unwrap();
+        assert_eq!(backend.ladder(), vec![("metal", wgpu::Backends::METAL)]);
+        assert_eq!(backends_name(wgpu::Backends::METAL), "metal");
+    }
+
+    #[test]
     fn gpu_backend_rejects_unknown_with_single_message() {
-        let error = GpuBackend::parse("metal").unwrap_err();
+        let error = GpuBackend::parse("unknown").unwrap_err();
         assert!(error.contains("auto|primary|dx12"), "文案要列全: {error}");
     }
 
@@ -559,6 +570,7 @@ mod tests {
             GpuBackend::Auto,
             GpuBackend::Primary,
             GpuBackend::Dx12,
+            GpuBackend::Metal,
             GpuBackend::Vulkan,
             GpuBackend::Gl,
             GpuBackend::All,

@@ -2858,12 +2858,12 @@ mod tests {
     /// GPU 接口取值与引擎 `YURIS_WGPU_BACKEND` 同一份(`GpuBackend`)。
     #[test]
     fn run_config_gpu_backend_parses_through_shared_table() {
-        for value in ["auto", "primary", "dx12", "vulkan", "gles", "gl", "all"] {
+        for value in ["auto", "primary", "dx12", "metal", "vulkan", "gles", "gl", "all"] {
             let json = format!(r#"{{"gpu_backend":"{value}"}}"#);
             let config = RunConfig::from_json(&json).expect("解析应成功");
             assert_eq!(config.gpu_backend, GpuBackend::parse(value).unwrap());
         }
-        assert!(RunConfig::from_json(r#"{"gpu_backend":"metal"}"#).is_err());
+        assert!(RunConfig::from_json(r#"{"gpu_backend":"unknown"}"#).is_err());
     }
 
     #[test]

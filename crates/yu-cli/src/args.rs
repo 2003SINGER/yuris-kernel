@@ -550,7 +550,7 @@ pub const HOST_TUNING_HELP: &str = "\n诊断/性能参数(与 Android run-config
   --font-fallback[=on|off]      逐字形缺字回退(默认 off;宿主字体优先)
   --pipeline-prewarm[=on|off]   启动期管线预热(默认 on)
   --png-backend image|libpng    PNG 解码后端(默认 image;libpng 仅 Android)
-  --wgpu-backend NAME           GPU 接口:auto|primary|dx12|vulkan|gl|all
+  --wgpu-backend NAME           GPU 接口:auto|primary|dx12|metal|vulkan|gl|all
   --wgpu-adapter NAME           适配器名称子串
   --plan-ir[=on|off]            Plan IR 解释器(默认 on;off = 旧参考解释器对拍)
   --vm-profile[=on|off]         VM opcode 逐条耗时归因
