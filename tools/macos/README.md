@@ -40,3 +40,15 @@ cargo test --locked -p yu-backend-wgpu --test wgpu -- --nocapture --test-threads
 ## 本地单游戏应用
 
 启动器会优先打开包内的 `Contents/Resources/Game/` 游戏目录，未内置游戏时显示目录选择器。命令行传入的绝对路径优先级最高。制作本地副本时，每个游戏应使用独立且稳定的 `CFBundleIdentifier`，在放入资源和图标后重新签名。内置游戏的存档位于 `~/Library/Application Support/YU-RIS/<CFBundleIdentifier>/save/`，移动应用不会改变此位置。目录选择器模式下的存档仍按游戏路径分开，二者不会自动合并。游戏和图标只保留在本机。
+
+## 外置 Game 和 Save 的便携目录
+
+在开发副本中准备好 `Game/`，把已有存档复制到相邻的 `Save/`。从仓库根目录运行以下命令。构建器拒绝覆盖现有应用。
+
+```sh
+python3 tools/macos/portable.py "$GAME_FOLDER" target/fast/yu-cli --id example
+```
+
+可用 `--icon /path/to/local.icns` 指定本地图标。应用以自身位置查找 Game 和 Save，移动时带上整个目录。双击会直接使用外层 Save，不合并 Game 内的存档。命令行运行包内的 `Contents/MacOS/Launcher --check-paths` 可打印参数。YU-RIS 的 `--smoke` 会运行 420 帧并写入日志和截图，限测试副本使用。
+
+同一工具可接收名为 `krkrsdl2` 的独立 Mac 二进制，实验性地加载 Game/data.xp3，指定外层 Save。打包成功只表示路径和签名可用，不能保证 Windows 插件兼容。两种模式均不自动加载外部补丁脚本。
