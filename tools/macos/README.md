@@ -36,3 +36,7 @@ cargo test --locked -p yu-backend-wgpu --test wgpu -- --nocapture --test-threads
 ```
 
 最后一组测试允许无 GPU 时跳过渲染，请核对日志中实际的 `adapter` 和 `[metal]` 标记。真实游戏仍需验证标题到正文、键鼠与 Retina 坐标、日文字体、语音和影片同步、后台恢复及重启读档。
+
+## 本地单游戏应用
+
+启动器会优先打开包内的 `Contents/Resources/Game/` 游戏目录，未内置游戏时显示目录选择器。命令行传入的绝对路径优先级最高。制作本地副本时，每个游戏应使用独立且稳定的 `CFBundleIdentifier`，在放入资源和图标后重新签名。内置游戏的存档位于 `~/Library/Application Support/YU-RIS/<CFBundleIdentifier>/save/`，移动应用不会改变此位置。目录选择器模式下的存档仍按游戏路径分开，二者不会自动合并。游戏和图标只保留在本机。

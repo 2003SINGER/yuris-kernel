@@ -13,13 +13,19 @@ func chooseProject() -> URL? {
     return panel.runModal() == .OK ? panel.url : nil
 }
 
+// Optional local game bundle. Keep saves outside the signed app, even after a move.
+let bundledGame = Bundle.main.url(forResource: "Game", withExtension: nil, subdirectory: nil)
+
 func run(_ project: URL) throws {
     let game = project.resolvingSymlinksInPath().standardizedFileURL
     let support = try FileManager.default.url(for: .applicationSupportDirectory,
         in: .userDomainMask, appropriateFor: nil, create: true)
     let key = SHA256.hash(data: Data(game.path.utf8)).prefix(8)
         .map { String(format: "%02x", $0) }.joined()
-    let home = support.appendingPathComponent("YU-RIS/\(game.lastPathComponent)-\(key)")
+    let saveID = game == bundledGame?.resolvingSymlinksInPath().standardizedFileURL
+        ? Bundle.main.bundleIdentifier : nil
+    let folder = saveID ?? "\(game.lastPathComponent)-\(key)"
+    let home = support.appendingPathComponent("YU-RIS/\(folder)")
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     let player = Process()
     player.executableURL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/yu-cli")
@@ -42,12 +48,13 @@ func run(_ project: URL) throws {
 
 let args = CommandLine.arguments
 let direct = args.count == 2 && args[1].hasPrefix("/")
-if let project = direct ? URL(fileURLWithPath: args[1]) : chooseProject() {
+if let project = direct ? URL(fileURLWithPath: args[1]) : (bundledGame ?? chooseProject()) {
     do {
         try run(project)
     } catch {
         if direct { fputs("\(error.localizedDescription)\n", stderr) }
         else {
+            _ = NSApplication.shared
             NSApp.unhide(nil)
             NSApp.activate(ignoringOtherApps: true)
             NSAlert(error: error).runModal()
