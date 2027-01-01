@@ -134,6 +134,7 @@ pub struct Project {
     packs: PackSet,
     /// 散盘叠层(存在时参与官方四源顺序;发行版根目录/开发工程 `data/`)。
     loose: Option<PathBuf>,
+    patch_dirs: Vec<PathBuf>,
     /// 官方脚本源顺序(默认模式 0:loose-first)。
     source_order: SourceOrder,
     /// 封包负载校验策略(兼容模式在 VFS 层的落点)。
@@ -358,6 +359,7 @@ impl Project {
             data_root: data_root.to_path_buf(),
             packs,
             loose,
+            patch_dirs: Vec::new(),
             source_order: SourceOrder::default(),
             // 缺省严格:直接使用 `Project` 的工具/测试维持旧行为;
             // 引擎启动路径由 `EngineOptions.compat` 显式改写。
@@ -450,6 +452,11 @@ impl Project {
         self.source_order = order;
     }
 
+    /// Mount explicit loose overrides above game resources, last directory wins.
+    pub fn add_patch_dir(&mut self, dir: PathBuf) {
+        self.patch_dirs.push(dir);
+    }
+
     /// 把基础包、增量层、散盘按官方顺序压入挂载栈。
     ///
     /// `Mount` 后挂覆盖:
@@ -465,6 +472,14 @@ impl Project {
                 self.push_loose(mount)?;
                 self.push_packs(mount)?;
             }
+        }
+        for dir in &self.patch_dirs {
+            if !dir.is_dir() {
+                return Err(Failure::runtime(format!("缺少补丁目录 {}", dir.display())));
+            }
+            mount.push(Box::new(DirSource::open(dir, CODEC).map_err(|d| {
+                Failure::runtime(format!("打开补丁目录 {} 失败: {d}", dir.display()))
+            })?));
         }
         // 合成资产叠层始终置顶(`LOAD[ID]` 缩略图)。
         mount.push(Box::new(self.overlay.clone()));
@@ -856,6 +871,29 @@ mod tests {
         project.set_checksum_policy(ChecksumPolicy::Loose);
         let source = project.open_source().unwrap();
         assert_eq!(lookup(source.as_ref(), b"a.txt"), b"patched");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn explicit_patch_layers_override_packs_and_preserve_fallback() {
+        let root = temp_root("patch-layers");
+        write_pack(
+            &root.join("data.ypf"),
+            &[(b"shared.txt".as_slice(), b"pack"), (b"base.txt", b"base")],
+        );
+        let mut project = Project::discover(&root, None).unwrap();
+        project.set_source_order(SourceOrder::PackFirst);
+        for layer in ["common", "macos"] {
+            let dir = root.join(layer);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("shared.txt"), layer).unwrap();
+            project.add_patch_dir(dir);
+            let source = project.open_source().unwrap();
+            assert_eq!(lookup(source.as_ref(), b"shared.txt"), layer.as_bytes());
+            assert_eq!(lookup(source.as_ref(), b"base.txt"), b"base");
+        }
+        project.add_patch_dir(root.join("missing"));
+        assert!(project.open_source().is_err());
         std::fs::remove_dir_all(&root).ok();
     }
 

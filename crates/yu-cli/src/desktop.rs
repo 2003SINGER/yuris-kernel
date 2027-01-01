@@ -134,6 +134,13 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             .map_err(|d| Failure::usage(format!("--patch: {d}")))?,
         None => yu_engine::patch::PatchSelection::default(),
     };
+    let mut patches = Vec::new();
+    while let Some(path) = args.flag("patch-dir") {
+        if path.is_empty() {
+            return Err(Failure::usage("--patch-dir requires a directory"));
+        }
+        patches.push(PathBuf::from(path));
+    }
     // 运行时翻译文件(与 headless 同一键)。
     let translate = args.flag("translate").map(PathBuf::from);
     // 宿主默认字体(与 headless 同一套 `font_options`:family 或字体文件)。
@@ -215,8 +222,16 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         );
     }
 
-    let project =
+    let mut project =
         Project::discover(Path::new(&root), data.as_deref()).map_err(|error| error.to_string())?;
+    for path in patches {
+        console.emit_host(
+            yu_log::console::HostLevel::Info,
+            "host",
+            &format!("patch-dir: {}", path.display()),
+        );
+        project.add_patch_dir(path);
+    }
     let (font, font_bytes) = crate::args::font_options(project.root(), font_arg)?;
     // 决策分支留痕(减少排查时间):数据入口选了哪条、调试口径、帧率——
     // 排查「为什么行为不同」时第一眼就要看的事实。
@@ -437,7 +452,7 @@ fn usage() -> String {
     "用法: yu-cli run <project-root> --mode desktop [--entry NAME] [--data PATH]\n\
      \x20      [--backend wgpu] [--title TEXT] [--width N] [--height N] [--fps N(>60 关 vsync)]\n\
      \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui[=PANELS]]\n\
-     \x20      [--no-sound] [--script case.json] [--save-root DIR]\n\
+     \x20      [--no-sound] [--script case.json] [--save-root DIR] [--patch-dir DIR]... [--patch MODE]\n\
      \x20      [--log-file PATH] [--frame-stats CSV] [--fps-monitor] [--profile-frames 1,4,340] [--pump-cap N]\n\
      \x20      [--present-mode autovsync|autonosync|fifo|mailbox|immediate]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\

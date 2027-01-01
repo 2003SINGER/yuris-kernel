@@ -51,4 +51,4 @@ python3 tools/macos/portable.py "$GAME_FOLDER" target/fast/yu-cli --id example
 
 可用 `--icon /path/to/local.icns` 指定本地图标。应用以自身位置查找 Game 和 Save，移动时带上整个目录。双击会直接使用外层 Save，不合并 Game 内的存档。命令行运行包内的 `Contents/MacOS/Launcher --check-paths` 可打印参数。YU-RIS 的 `--smoke` 会运行 420 帧并写入日志和截图，限测试副本使用。
 
-同一工具可接收名为 `krkrsdl2` 的独立 Mac 二进制，实验性地加载 Game/data.xp3，指定外层 Save。打包成功只表示路径和签名可用，不能保证 Windows 插件兼容。两种模式均不自动加载外部补丁脚本。
+同一工具可接收名为 `krkrsdl2` 的独立 Mac 二进制，实验性地加载 Game/data.xp3，指定外层 Save。打包成功只表示路径和签名可用，不能保证 Windows 插件兼容。YU-RIS 便携版会加载 [Patches 资源层](../../README.md#接入已有中文补丁)，需要支持 `--patch-dir` 的桌面运行时。KiriKiri 尚未接入。

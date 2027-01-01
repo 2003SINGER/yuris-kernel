@@ -36,6 +36,38 @@ do {
     var args = kr ? [project.path, "-datapath=" + save.path + "/", "-debugwin=no", "-deffont=Hiragino Sans"] :
         ["run",game.path,"--mode","desktop","--backend","wgpu","--wgpu-backend","metal",
          "--font","Hiragino Sans","--save-root",save.path,"--log-file",logs.appendingPathComponent("player.jsonl").path]
+    if !kr {
+        let patches = root.appendingPathComponent("Patches")
+        let base = patches.resolvingSymlinksInPath().path + "/"
+        var codec: String?
+        for layer in ["common", "macos"] {
+            let folder = patches.appendingPathComponent(layer)
+            let files = folder.appendingPathComponent("files")
+            let marker = folder.appendingPathComponent("encoding.txt")
+            for item in [files, marker] where fm.fileExists(atPath: item.path) {
+                guard item.resolvingSymlinksInPath().path.hasPrefix(base) else {
+                    fail("补丁路径越界 " + item.path)
+                }
+            }
+            if fm.fileExists(atPath: marker.path) {
+                codec = try String(contentsOf: marker, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if fm.fileExists(atPath: files.path) {
+                args += ["--patch-dir", files.path]
+            } else if fm.fileExists(atPath: marker.path) {
+                fail("找不到补丁目录 " + files.path)
+            }
+        }
+        if let codec = codec {
+            guard !codec.isEmpty && !codec.hasPrefix("-") else { fail("补丁编码无效") }
+            args += ["--patch", codec]
+            if codec == "gbk" {
+                args[args.firstIndex(of: "--font")! + 1] = "PingFang SC"
+                args.append("--font-lock")
+            }
+        }
+    }
     if CommandLine.arguments.dropFirst().first == "--check-paths" {
         print(binary.path, args)
         exit(0)

@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Force -Path $save | Out-Null
 & .\target\release\yu-cli.exe run $game --mode desktop --backend wgpu --save-root $save
 ```
 
-[桌面参数实现](crates/yu-cli/src/desktop.rs)中，`--patch` 选择文本编码。单个翻译文件可用 `--translate <文件绝对路径>`，启动器应先选出最终文件。多文件资源覆盖还需要引擎支持。Windows 不要照搬 Mac 的 Metal 参数。
+[桌面参数实现](crates/yu-cli/src/desktop.rs)中，`--patch` 选择文本编码。单个翻译文件可用 `--translate <文件绝对路径>`，启动器应先选出最终文件。桌面模式可重复传入 `--patch-dir` 挂载散装资源。Windows 不要照搬 Mac 的 Metal 参数。
 
 macOS 用 [portable.py](tools/macos/portable.py) 封装单作 .app。运行 `游戏名.app/Contents/MacOS/Launcher --check-paths` 检查参数。通用 GUI 版默认存档在 Application Support。便携版已在 M3 上测试《夏之锁》和《猫忍之心3》到标题画面，跨端往返存档需单独验证。
 
@@ -46,9 +46,46 @@ macOS 用 [portable.py](tools/macos/portable.py) 封装单作 .app。运行 `游
 
 **Windows 接入**　已有相同版本的原版时，把完整原版放在 `Game/`，只需另外部署对应运行时、启动器和适用补丁。首次迁移先备份旧档，在副本上验证读写。直接打开 `Game/` 里的原 EXE 仍遵循原存档规则。不同运行时互读验证通过后再共用 `Save/`，否则分子目录隔离。避免多端同时写档。
 
+### 接入已有中文补丁
+
+以《夏之锁》1.01 的掌机汉化为例，保留原版 `Game/ysbin/yst00151.ybn`。将已适配的中文脚本及图片放进下面的目录。仅有 Windows 汉化 EXE 或只改编码都无法替代这些文件。补丁包含游戏脚本，只使用可信来源。
+
+```text
+Patches/common/
+├── encoding.txt       一行 gbk，UTF-8 无 BOM
+└── files/
+    ├── ysbin/
+    ├── cg/
+    └── cgsys/
+```
+
+Windows 在前面的 PowerShell 示例中设置好 `$root`、`$game` 和 `$save` 后，使用以下命令。旧版 CLI 需重新编译。
+
+```powershell
+$patchArgs = @()
+$codec = $null
+foreach ($layer in 'common', 'windows') {
+    $folder = Join-Path $root "Patches/$layer"
+    $files = Join-Path $folder 'files'
+    $marker = Join-Path $folder 'encoding.txt'
+    if (Test-Path -LiteralPath $marker) {
+        if (!(Test-Path -LiteralPath $files -PathType Container)) { throw "Missing $files" }
+        $codec = (Get-Content -LiteralPath $marker -Raw).Trim()
+    }
+    if (Test-Path -LiteralPath $files -PathType Container) { $patchArgs += @('--patch-dir', $files) }
+}
+if ($codec) { $patchArgs += @('--patch', $codec) }
+& .\target\release\yu-cli.exe run $game --mode desktop --backend wgpu --save-root $save @patchArgs
+```
+
+桌面引擎依次挂载游戏资源、命令行指定的各层和运行时生成的缩略图。同名文件后层优先。`files/` 用实体文件，符号链接会被跳过。这里只覆盖引擎资源查找，不能替换宿主程序、动态库或重定向存档。要复测原版，可暂时将 `Patches` 改名并使用独立测试档。
+
+- Mac 单作启动器依次检查 `common` 和 `macos`，最后一个编码声明生效。GBK 使用苹方简体。`--check-paths` 可检查传参。
+- [X55 适配脚本](tools/x55/portable.sh) 针对已安装 V2 mainline3-F5、黑体和手柄管理器的 ROCKNIX 设备。复制到单作目录，命名为 `夏之锁.sh`。旧二进制缺少 `--patch-dir`，脚本在内存中合并上面三个散装目录并链接原包，退出时清理。`bash 夏之锁.sh --test` 使用隔离存档跑 60 帧。直接运行走掌机图形界面。其他设备需要先适配宿主路径。
+
 ### 谁加载补丁
 
-**以下是约定，自动加载尚未实现。** 三端启动器都可以调度补丁。以启动器自身所在目录为根（macOS 取 .app 的父目录），用绝对路径逐项传参，支持中文和空格。Windows 可从 `GetModuleFileNameW` 取得启动器路径，避免依赖快捷方式的工作目录。
+**当前实现**　Mac 便携版和《夏之锁》X55 适配脚本已支持下方目录。Windows 可以先用新构建的桌面 CLI。完整版本检查和自动冲突检测仍是设计目标。 三端启动器都可以调度补丁。以启动器自身所在目录为根（macOS 取 .app 的父目录），用绝对路径逐项传参，支持中文和空格。Windows 可从 `GetModuleFileNameW` 取得启动器路径，避免依赖快捷方式的工作目录。
 
 1. 启动器检查游戏版本、引擎构建和所需能力。按明确列出的补丁及顺序选择 `common`，再选当前平台，最后选设备。X55 依次使用 `common → linux → linux/x55`，普通 Linux 跳过最后一层。只加载声明的文件，禁止路径越界和自动执行目录里的程序。
 2. 引擎通过已有参数或资源查找接口读取选中的文件。同一资源由后层覆盖前层，同层冲突要明确顺序。未覆盖的资源回到 `Game/`。缺少必需补丁、版本不符或宿主无法加载时，报出具体原因并停止。可选项跳过时记录原因。
