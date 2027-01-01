@@ -1,6 +1,6 @@
 # 在 macOS 上运行 YU-RIS
 
-在 Apple M3、macOS 27.2.1 上验证了 arm64 构建、Metal 窗口、合成脚本、截图和逐帧统计。尚未用完整游戏验证兼容性。构建脚本生成本机架构的临时签名应用，未做 Developer ID 签名或公证。
+在 Apple M3、macOS 27.2.1 上验证了 arm64 构建、Metal 窗口、合成脚本、截图和逐帧统计。另用两款游戏验证了标题菜单，尚未验证完整流程。构建脚本生成本机架构的临时签名应用，未做 Developer ID 签名或公证。
 
 ## 构建与启动
 
@@ -14,13 +14,13 @@ tools/macos/build.sh
 open target/fast/YU-RIS.app
 ```
 
-选择游戏根目录。应用从 Homebrew 默认目录查找外部 ffmpeg 和 ffprobe。每个游戏的存档和日志放在 `~/Library/Application Support/YU-RIS/<目录名>-<路径摘要>/` 下的 `save/` 和 `player.jsonl`。移动游戏目录会改变摘要，需要手动迁移存档。首次测试请用游戏副本。
+选择游戏根目录。启动器使用系统自带的 Hiragino Sans 作为宿主默认字体，避免脚本未指定字体且系统没有 MS Gothic 时对白留空。未开启 `--font-lock`，脚本仍可选择其他已安装字体。应用从 Homebrew 默认目录查找外部 ffmpeg 和 ffprobe。每个游戏的存档和日志放在 `~/Library/Application Support/YU-RIS/<目录名>-<路径摘要>/` 下的 `save/` 和 `player.jsonl`。移动游戏目录会改变摘要，需要手动迁移存档。首次测试请用游戏副本。
 
 也可在终端直接运行。将 GAME 指向游戏根目录，使用独立的存档目录：
 
 ```sh
 target/fast/yu-cli run "$GAME" --mode desktop --backend wgpu \
-  --wgpu-backend metal --save-root "$(mktemp -d)"
+  --wgpu-backend metal --font "Hiragino Sans" --save-root "$(mktemp -d)"
 ```
 
 显式选择 `metal` 只尝试 Metal。默认 `auto` 保持原有平台选择。窗口被遮挡时，宿主允许当次取帧失败，后续继续尝试。退出日志的 `frames` 记录逻辑帧，`presents` 记录实际调用呈现的次数，含额外重绘。

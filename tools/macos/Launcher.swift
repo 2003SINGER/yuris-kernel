@@ -28,7 +28,8 @@ func run(_ project: URL) throws {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
     ]) { _, new in new }
     player.arguments = ["run", game.path, "--mode", "desktop", "--backend", "wgpu",
-        "--wgpu-backend", "metal", "--save-root", home.appendingPathComponent("save").path,
+        "--wgpu-backend", "metal", "--font", "Hiragino Sans",
+        "--save-root", home.appendingPathComponent("save").path,
         "--log-file", home.appendingPathComponent("player.jsonl").path]
     NSApp?.hide(nil)
     try player.run()
