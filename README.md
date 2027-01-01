@@ -8,6 +8,56 @@ This fork adapts [yuris-kernel](https://github.com/NotFaceGUI/yuris-kernel) for 
 
 **macOS 桌面试验版** · [构建 YU-RIS.app、存档路径与 Metal 回归测试](tools/macos/README.md)
 
+同一目录约定 · [yuris-kernel](https://github.com/2003SINGER/yuris-kernel/blob/dev/portable-launcher/README.md) · [krkrsdl2](https://github.com/2003SINGER/krkrsdl2/blob/dev/portable-kag/README.md) · [artemis-compat](https://github.com/2003SINGER/artemis-compat/blob/docs/portable-games/README.md)
+
+## Windows 从这里开始 · YU-RIS
+
+`dev/portable-launcher` 提供便携启动器实验。`x55/v2` 的掌机测试结果见下文。Windows 先用本机构建的 `yu-cli.exe` 验证路径，在仓库根目录运行 PowerShell，按实际位置修改第一行。
+
+```powershell
+$root = (Resolve-Path -LiteralPath 'D:\Games\测试 游戏').Path
+$game = Join-Path $root 'Game'
+$save = Join-Path $root 'Save'
+New-Item -ItemType Directory -Force -Path $save | Out-Null
+& .\target\release\yu-cli.exe run $game --mode desktop --backend wgpu --save-root $save
+```
+
+[桌面参数实现](crates/yu-cli/src/desktop.rs)中，`--patch` 选择文本编码。单个翻译文件可用 `--translate <文件绝对路径>`，启动器应先选出最终文件。多文件资源覆盖还需要引擎支持。Windows 不要照搬 Mac 的 Metal 参数。
+
+macOS 用 [portable.py](tools/macos/portable.py) 封装单作 .app。运行 `游戏名.app/Contents/MacOS/Launcher --check-paths` 检查参数。通用 GUI 版默认存档在 Application Support。便携版已在 M3 上测试《夏之锁》和《猫忍之心3》到标题画面，跨端往返存档需单独验证。
+
+## 便携游戏目录
+
+每款游戏独立一个目录。以下是三端共用的目标布局，只放实际用到的启动器和补丁层。
+
+```text
+游戏名/
+├── Game/              原版完整目录，保留原 EXE、插件和资源的相对位置
+├── Save/              玩家存档，升级和回滚时保留
+├── Patches/           可选，按游戏版本维护
+│   ├── common/        多端共用
+│   ├── windows/       Windows
+│   ├── macos/         macOS
+│   └── linux/x55/     X55 专用
+├── 游戏名.exe          Windows 便携启动器（规划）
+├── 游戏名.app          macOS 启动器
+└── 游戏名.sh           X55 启动脚本
+```
+
+**Windows 接入**　已有相同版本的原版时，把完整原版放在 `Game/`，只需另外部署对应运行时、启动器和适用补丁。首次迁移先备份旧档，在副本上验证读写。直接打开 `Game/` 里的原 EXE 仍遵循原存档规则。不同运行时互读验证通过后再共用 `Save/`，否则分子目录隔离。避免多端同时写档。
+
+### 谁加载补丁
+
+**以下是约定，自动加载尚未实现。** 三端启动器都可以调度补丁。以启动器自身所在目录为根（macOS 取 .app 的父目录），用绝对路径逐项传参，支持中文和空格。Windows 可从 `GetModuleFileNameW` 取得启动器路径，避免依赖快捷方式的工作目录。
+
+1. 启动器检查游戏版本、引擎构建和所需能力。按明确列出的补丁及顺序选择 `common`，再选当前平台，最后选设备。X55 依次使用 `common → linux → linux/x55`，普通 Linux 跳过最后一层。只加载声明的文件，禁止路径越界和自动执行目录里的程序。
+2. 引擎通过已有参数或资源查找接口读取选中的文件。同一资源由后层覆盖前层，同层冲突要明确顺序。未覆盖的资源回到 `Game/`。缺少必需补丁、版本不符或宿主无法加载时，报出具体原因并停止。可选项跳过时记录原因。
+3. 每款游戏记录可复现的组合，包括原版版本、引擎提交、补丁版本和顺序。启动日志列出实际生效的层和存档路径。排错时先用测试档禁用全部补丁，再逐层启用。回滚时恢复匹配的运行时和补丁组合，保留玩家档。
+
+**从 X55 迁移**　逐条检查现有脚本。编译依赖、缺失的引擎接口和通用读档修复进引擎仓库，重新构建对应平台。单作脚本或资源修正放该作补丁层，按键和性能参数留在启动器。先验证共用修正，再为确实有差异的平台加覆盖。仓库只提交代码、说明和可分发的测试样例。
+
+**验收**　从其他工作目录启动，检查标题、对话推进、存档、退出重开和读档。再把整个目录移到带空格的中文路径重复测试，核对 `Game/` 没有新增写入。跨端验证用存档副本做 A 存 → B 读写 → A 再读。
+
 ## 选择版本
 
 | 入口 | 适用场景 |
@@ -21,13 +71,14 @@ This fork adapts [yuris-kernel](https://github.com/NotFaceGUI/yuris-kernel) for 
 使用仓库固定的 Rust 1.95.0。先按[上游说明](README.upstream.md)准备桌面构建依赖。以下命令构建当前主机架构的程序。请自行准备游戏，并使用独立的测试副本及存档环境。
 
 ```sh
-git clone --branch x55/v2 --recurse-submodules https://github.com/2003SINGER/yuris-kernel.git
+git clone --branch dev/portable-launcher --recurse-submodules https://github.com/2003SINGER/yuris-kernel.git
 cd yuris-kernel
 cargo build --locked --release -p yu-cli --bin yu-cli
-target/release/yu-cli run "$GAME" --mode desktop --backend wgpu --width 1280 --height 720 --fps 60
+ROOT="/path/to/游戏名"
+target/release/yu-cli run "$ROOT/Game" --save-root "$ROOT/Save" --mode desktop --backend wgpu --width 1280 --height 720 --fps 60
 ```
 
-把 `GAME` 设为测试工程目录。交叉编译时需要 AArch64 GNU 链接器、目标平台的库与 pkg-config 搜索路径。准备好 sysroot 后，构建命令为 `cargo build --locked --profile fast --target aarch64-unknown-linux-gnu -p yu-cli --bin yu-cli -j 2`。主机编译出的 x86-64 文件无法直接在 X55 上运行。
+把 `ROOT` 改为单作目录。交叉编译时需要 AArch64 GNU 链接器、目标平台的库与 pkg-config 搜索路径。准备好 sysroot 后，构建命令为 `cargo build --locked --profile fast --target aarch64-unknown-linux-gnu -p yu-cli --bin yu-cli -j 2`。主机编译出的 x86-64 文件无法直接在 X55 上运行。
 
 ## 排查画面与输入问题
 
