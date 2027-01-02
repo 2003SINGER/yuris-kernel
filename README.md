@@ -83,6 +83,34 @@ if ($codec) { $patchArgs += @('--patch', $codec) }
 - Mac 单作启动器依次检查 `common` 和 `macos`，最后一个编码声明生效。GBK 使用苹方简体、Big5 使用苹方繁体。`--check-paths` 可检查传参。
 - [X55 适配脚本](tools/x55/portable.sh) 针对已安装 V2 mainline3-F5、黑体和手柄管理器的 ROCKNIX 设备。复制到单作目录，命名为 `夏之锁.sh`。旧二进制缺少 `--patch-dir`，脚本在内存中合并上面三个散装目录并链接原包，退出时清理。`bash 夏之锁.sh --test` 使用隔离存档跑 60 帧。直接运行走掌机图形界面。其他设备需要先适配宿主路径。
 
+### 诊断模式与独立测试存档（统一约定）
+
+YU-RIS 的 `yu-cli run`（headless/desktop）与 macOS 便携 Launcher 按三引擎统一约定提供诊断模式：
+
+- 引擎布尔旗标 `--diagnostic` 必须同时给 `--test-save-dir DIR`（空格与 `=` 两种写法都支持）。缺一或单独给 `--test-save-dir` 均为 usage error（退出码 2），在启动引擎、打开日志或写入存档之前就结束。
+- 诊断时所有存档只写 `--test-save-dir`；即使同时传了普通 `--save-root` 也完全忽略它。headless 本来就是无窗，但仍强制测试存档；desktop 隐藏窗口且不激活前台（macOS 用 `NSApplicationActivationPolicyProhibited`，窗口 `with_visible(false)`，禁止任何 `focus_window`），并禁止与 `--fullscreen` 同用（usage error）。给 `--frames N` 仍按帧退出，不带则持续运行到被杀/脚本退出；`--paused`/`--step-to` 仍可用。
+- 隐藏窗口的 swapchain 在 macOS 上通常被系统报 occluded，宿主在诊断模式关闭 redraw-reuse 并走引擎离屏渲染，因此仍会 tick、渲染、写日志/截图（`presents=0` 属预期）。日志会输出 `diagnostic mode: hidden window, test save root=...` 或 `diagnostic mode: headless, test save root=...`，不打印普通 Save。
+- Launcher 参数（顺序任意）：`--diagnostic`、`--smoke`、`--check-paths`、`--help`/`-h`，并忽略 Finder 的 `-psn_*`。未知旗标或多余位置参数只向 stderr 打印错误+用法，退出码 2，且发生在创建目录、NSAlert、exec 之前。`--check-paths` 打印最终 argv 后退出 0，不创建任何目录，可与 `--diagnostic`/`--smoke` 组合查看将执行的参数。
+- Launcher `--diagnostic` 固定使用 `<root>/Save-test/`：基础 `--save-root` 与 `--test-save-dir` 都指向它，最终 argv 中不出现 `<root>/Save`；只创建/检查 `Save-test` 与日志目录，不创建或写普通 `Save`。普通（无 `--diagnostic`/`--smoke`）行为不变，仍使用 `<root>/Save`。
+- `--smoke` 隐含诊断模式，追加 `--frames 420 --no-sound --frame-stats <logs>/frames.csv --shot <logs>/last.png`；隐藏运行，日志/截图写入 logs（有相邻 `Data/` 时为 `Data/portable/logs/<bundle-id>/`，否则回退 `~/Library/Logs/PortableGames/`），不再使用用户 Save。
+- 通用 `YU-RIS.app` 的 [Launcher.swift](tools/macos/Launcher.swift) 也拒绝未知旗标和多余位置参数（stderr + 退出码 2）；无参双击与单绝对路径用法保持不变。
+
+手动诊断（不启可见窗口；用独立目录并可同时验证普通 `--save-root` 被忽略）：
+
+```sh
+ROOT=/path/to/猫忍之心3
+T=$(mktemp -d)
+yu-cli run "$ROOT/Game" --mode desktop --diagnostic --test-save-dir "$T" \
+  --save-root /path/to/should-not-be-touched --frames 120 --shot "$T/frame.png"
+```
+
+便携 Launcher 冒烟：
+
+```sh
+"$ROOT/猫忍之心3.app/Contents/MacOS/Launcher" --smoke
+"$ROOT/猫忍之心3.app/Contents/MacOS/Launcher" --check-paths --diagnostic
+```
+
 ### 繁中发行版与窗口关闭确认（《猫忍之心3》）
 
 《猫忍之心3》是官方繁中版，运行时身份为 `NEKO-NIN exHeart 3` / YU-RIS `0.555`。它没有 `ysbin/` 散文件、`codecs.json`、`sjis_ext.bin` 或外部汉化补丁：编译脚本在 `pac/bn.ypf`（CP932，仅少量调试/确认题头字面量），外置剧本在 `pac/sc.ypf` 的 42 个 `scenario/*.txt`；每句台词同时有 `\LE(...)`（ASCII 英文）与 `\LC(...)`（**Big5** 繁中）。`pac/cgsys_ec.ypf` 的 `cgsys_c/` 是繁中 UI 图（`confirm/dialog_end.png` 等）。`Settings_Chinese.txt` / `Settings_English.txt` 只是 `settings.exe` 的界面文案，`yscfg.dat` 是 128 字节引擎设置，都不参与正文解码。

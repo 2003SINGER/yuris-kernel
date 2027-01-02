@@ -3,6 +3,7 @@
 //! 只覆盖本 crate 的命令行;未知 `--flag` 显式报错,不静默忽略。
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use crate::{CliResult, Failure};
 
@@ -576,6 +577,56 @@ pub fn switch_flag(args: &mut ArgReader, name: &str) -> CliResult<bool> {
     }
 }
 
+/// 统一诊断模式的存档参数(`--diagnostic` 必须与 `--test-save-dir` 成对)。
+///
+/// `--test-save-dir` 存在即表示诊断开启;诊断时用该目录覆盖普通
+/// `--save-root`,即使二者同时给出也绝不使用普通存档根。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticFlags {
+    /// 诊断模式专用的测试存档根;`Some` = 诊断开启。
+    pub test_save_dir: Option<PathBuf>,
+}
+
+impl DiagnosticFlags {
+    pub fn enabled(&self) -> bool {
+        self.test_save_dir.is_some()
+    }
+
+    /// 诊断时返回测试目录;普通模式保留调用方给的 `--save-root`。
+    pub fn save_root_override(&self, normal: Option<PathBuf>) -> Option<PathBuf> {
+        self.test_save_dir.clone().or(normal)
+    }
+}
+
+/// 解析并校验 `--diagnostic` / `--test-save-dir DIR`(支持空格与 `=` 形式)。
+///
+/// 缺一或只给 `--test-save-dir` 都是 usage error(退出码 2);纯解析,
+/// 不创建目录、不碰存档,调用方必须在任何启动/落盘动作前调用。
+pub fn diagnostic_flags(args: &mut ArgReader) -> CliResult<DiagnosticFlags> {
+    let diagnostic = args.switch("diagnostic");
+    let test_save_dir = args.flag("test-save-dir");
+    let raw = match (diagnostic, test_save_dir) {
+        (false, None) => return Ok(DiagnosticFlags::default()),
+        (true, None) => {
+            return Err(Failure::usage(
+                "--diagnostic 必须同时给出 --test-save-dir DIR",
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(Failure::usage(
+                "--test-save-dir 只能与 --diagnostic 一起使用",
+            ))
+        }
+        (true, Some(raw)) => raw,
+    };
+    if raw.trim().is_empty() {
+        return Err(Failure::usage("--test-save-dir 需要一个非空目录"));
+    }
+    Ok(DiagnosticFlags {
+        test_save_dir: Some(PathBuf::from(raw)),
+    })
+}
+
 /// `--font` 的统一宿主映射:family 名 → `FontChoice::Family`;
 /// 字体文件路径 → 读成字节 + `FontChoice::HostFont`。
 ///
@@ -691,5 +742,80 @@ mod tests {
         assert_eq!(parsed.render, tuning.render);
         assert_eq!(parsed.gpu_backend, tuning.gpu_backend);
         assert_eq!(parsed.gpu_adapter, tuning.gpu_adapter);
+    }
+
+    #[test]
+    fn diagnostic_requires_test_save_dir() {
+        let mut args = reader(&["--diagnostic"]);
+        let error = diagnostic_flags(&mut args).expect_err("缺少 --test-save-dir 应报错");
+        assert_eq!(error.exit, crate::EXIT_FAIL);
+        assert!(
+            error.message.contains("--test-save-dir"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn test_save_dir_requires_diagnostic() {
+        let mut args = reader(&["--test-save-dir", "/tmp/yu-test-save"]);
+        let error = diagnostic_flags(&mut args).expect_err("单独 --test-save-dir 应报错");
+        assert_eq!(error.exit, crate::EXIT_FAIL);
+        assert!(error.message.contains("--diagnostic"), "{}", error.message);
+    }
+
+    #[test]
+    fn diagnostic_rejects_empty_test_save_dir() {
+        for tokens in [
+            vec!["--diagnostic", "--test-save-dir"],
+            vec!["--diagnostic", "--test-save-dir="],
+            vec!["--diagnostic", "--test-save-dir", "   "],
+        ] {
+            let mut args = reader(&tokens);
+            let error = diagnostic_flags(&mut args).expect_err("空目录应报错");
+            assert_eq!(error.exit, crate::EXIT_FAIL);
+        }
+    }
+
+    #[test]
+    fn diagnostic_accepts_both_forms_and_overrides_normal_save_root() {
+        let tmp = std::env::temp_dir().join("yu test save dir");
+        let tmp_s = tmp.to_string_lossy().to_string();
+        for tokens in [
+            vec![
+                "--save-root",
+                "/normal/save",
+                "--test-save-dir",
+                tmp_s.as_str(),
+                "--diagnostic",
+            ],
+            vec![
+                "--diagnostic",
+                "--save-root=/normal/save",
+                &format!("--test-save-dir={tmp_s}"),
+            ],
+        ] {
+            let mut args = reader(&tokens);
+            let normal = args.flag("save-root").map(PathBuf::from);
+            let flags = diagnostic_flags(&mut args).expect("成对参数应成功");
+            args.finish().expect("不应有未知参数");
+            assert!(flags.enabled());
+            assert_eq!(flags.test_save_dir.as_deref(), Some(tmp.as_path()));
+            // 普通 --save-root 同时存在也不得生效。
+            assert_eq!(flags.save_root_override(normal), Some(tmp.clone()));
+        }
+    }
+
+    #[test]
+    fn non_diagnostic_keeps_normal_save_root() {
+        let mut args = reader(&["--save-root", "/normal/save"]);
+        let normal = args.flag("save-root").map(PathBuf::from);
+        let flags = diagnostic_flags(&mut args).expect("无诊断参数应成功");
+        args.finish().expect("不应有未知参数");
+        assert!(!flags.enabled());
+        assert_eq!(
+            flags.save_root_override(normal),
+            Some(PathBuf::from("/normal/save"))
+        );
     }
 }

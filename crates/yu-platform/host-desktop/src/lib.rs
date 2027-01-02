@@ -582,6 +582,12 @@ pub struct HostOptions {
     /// 退出时把最后一帧写成 PNG。
     pub shot: Option<PathBuf>,
     pub fullscreen: bool,
+    /// 统一诊断模式(`--diagnostic`):必须隐藏窗口且不激活前台。
+    ///
+    /// 由 CLI 保证同时给出 `--test-save-dir` 并把引擎 `save_root` 覆盖为
+    /// 测试目录;宿主只负责窗口/事件循环不出现、不抢占前台。与
+    /// `--fullscreen` 互斥(CLI 侧 usage error)。
+    pub diagnostic: bool,
     /// 最近邻放大(像素风)。
     pub pixel: bool,
     /// 启用 egui 调试面板(F1 与 F5–F9 归宿主)。
@@ -659,6 +665,7 @@ impl Default for HostOptions {
             frames: None,
             shot: None,
             fullscreen: false,
+            diagnostic: false,
             pixel: false,
             debug_ui: false,
             debug_panels: ui::DebugPanels::ALL,
@@ -708,7 +715,27 @@ pub fn run(engine: Engine, opts: HostOptions) -> Result<(), String> {
         }
     );
     let mut app = App::new(engine, opts)?;
-    let event_loop = EventLoop::new().map_err(|e| format!("创建事件循环失败: {e}"))?;
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    if app.opts.diagnostic {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        // 诊断模式绝不进入前台:Dock 不出现、不自动激活、不抢当前 app。
+        builder.with_activation_policy(ActivationPolicy::Prohibited);
+        builder.with_activate_ignoring_other_apps(false);
+    }
+    let event_loop = builder
+        .build()
+        .map_err(|e| format!("创建事件循环失败: {e}"))?;
+    if app.opts.diagnostic {
+        host_line!(
+            "yu-desktop: diagnostic mode: hidden window, no foreground activation{}",
+            if cfg!(target_os = "macos") {
+                " (NSApplicationActivationPolicyProhibited)"
+            } else {
+                ""
+            }
+        );
+    }
     event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now()));
     event_loop
         .run_app(&mut app)
@@ -1192,6 +1219,15 @@ impl App {
                 "yu-desktop: --step-to {target}: 固定步长推进到逻辑帧 {target} 后暂停(每帧取证)"
             );
         }
+        // 诊断隐藏窗口的 swapchain 在 macOS 上通常报告 Occluded;若仍走
+        // X55 redraw-reuse,会在 acquire 失败后直接 Reused 而永远不渲染。
+        // 诊断模式关闭 reuse,让 pending=None 走引擎离屏渲染,保证帧/截图/
+        // 诊断数据仍然有效(不激活窗口的离屏方案)。
+        let redraw_reuse_enabled = !opts.diagnostic
+            && !matches!(
+                std::env::var("X55_REDRAW").ok().as_deref(),
+                Some("0" | "off" | "false" | "no")
+            );
         Ok(Self {
             engine,
             opts,
@@ -1241,10 +1277,7 @@ impl App {
             pacer: pacer::FramePacer::default(),
             present_skipped: 0,
             presents: 0,
-            redraw_reuse_enabled: !matches!(
-                std::env::var("X55_REDRAW").ok().as_deref(),
-                Some("0" | "off" | "false" | "no")
-            ),
+            redraw_reuse_enabled,
             redraw_gate: yu_gfx::redraw::ReuseGate::new(),
             redraw_forced: false,
             redraw_sig_us_sum: 0,
@@ -1467,7 +1500,10 @@ impl App {
                     host_line!("yu-desktop: script frame={} restore", item.frame);
                     if let Some(window) = &self.window {
                         window.set_minimized(false);
-                        window.focus_window();
+                        // 诊断模式禁止任何前台激活;恢复最小化也不得抢焦点。
+                        if !self.opts.diagnostic {
+                            window.focus_window();
+                        }
                     }
                 }
                 ScriptAction::FocusLost => {
@@ -2822,10 +2858,14 @@ impl ApplicationHandler for App {
             .with_title(self.opts.title.clone())
             .with_inner_size(physical)
             .with_min_inner_size(LogicalSize::new(320.0, 240.0));
+        if self.opts.diagnostic {
+            // 隐藏窗口 + 不激活:事件循环仍由定时器驱动 tick/draw。
+            attrs = attrs.with_visible(false).with_active(false);
+        }
         if let Some(icon) = self.opts.icon.as_ref().and_then(window_icon) {
             attrs = attrs.with_window_icon(Some(icon));
         }
-        if self.opts.fullscreen {
+        if self.opts.fullscreen && !self.opts.diagnostic {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let window = match event_loop.create_window(attrs) {

@@ -118,7 +118,16 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             .unwrap_or(false),
     };
     // 存档根:缺省 = 工程根 `save/`;显式给目录才重定向。
-    let save_root = args.flag("save-root").map(PathBuf::from);
+    // 诊断模式必须同时给 --diagnostic + --test-save-dir;桌面诊断强制
+    // 使用测试目录,普通 --save-root 即使同时给出也不得生效。
+    let normal_save_root = args.flag("save-root").map(PathBuf::from);
+    let diagnostic = crate::args::diagnostic_flags(&mut args)?;
+    if diagnostic.enabled() && fullscreen {
+        return Err(Failure::usage(
+            "--diagnostic 不能与 --fullscreen 一起使用(诊断模式禁止前台全屏)",
+        ));
+    }
+    let save_root = diagnostic.save_root_override(normal_save_root);
     // 强制存档块压缩层(与 headless 同一口径;只影响写盘)。
     let save_codec = crate::args::save_codec_flag(args.flag("save-codec"))?;
     // 全屏影片解码后端;桌面当前没有外置后端,`external` 会在播片时
@@ -174,6 +183,16 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         LOG_RECENT_CAP,
         opened.as_ref().map(|(_, file)| file.clone()),
     ));
+    if let Some(test_dir) = diagnostic.test_save_dir.as_deref() {
+        console.emit_host(
+            yu_log::console::HostLevel::Info,
+            "host",
+            &format!(
+                "diagnostic mode: hidden window, test save root={}",
+                test_dir.display()
+            ),
+        );
+    }
     // 日志文件打不开不许静默(旧代码在此静默禁用文件日志——Q1 自查 a 类);
     // 但默认路径失败不挡运行,降级为「无文件日志」并 WARN 留痕。
     if cfg!(debug_assertions) {
@@ -395,6 +414,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             res_probe,
             spl_probe,
             present_mode,
+            diagnostic: diagnostic.enabled(),
         },
     )
     .map_err(|error| Failure::runtime(error))
@@ -460,6 +480,7 @@ fn usage() -> String {
      \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui[=PANELS]]\n\
      \x20      [--no-sound] [--script case.json] [--save-root DIR] [--patch-dir DIR]... [--patch MODE]\n\
      \x20      [--close-label LABEL]\n\
+     \x20      [--diagnostic --test-save-dir DIR]\n\
      \x20      [--log-file PATH] [--frame-stats CSV] [--fps-monitor] [--profile-frames 1,4,340] [--pump-cap N]\n\
      \x20      [--present-mode autovsync|autonosync|fifo|mailbox|immediate]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\
@@ -473,6 +494,9 @@ fn usage() -> String {
      \x20 --capture-dir  取证输出目录(默认 target/tmp/debug-ui/s<unix>)\n\
      \x20 --paused       启动即暂停(配合快捷键定帧排查)\n\
      \x20 --step-to N    固定步长推进到逻辑帧 N 后暂停(每帧取证;--paused 的自动化版)\n\
-     \x20 --record       启动即录制(实时帧进环形缓冲,F9/退出时落盘;不停住)"
+     \x20 --record       启动即录制(实时帧进环形缓冲,F9/退出时落盘;不停住)\n\
+     \x20 --diagnostic --test-save-dir DIR  诊断模式(必须成对):隐藏窗口、不激活\n\
+     \x20   前台、所有存档只写 DIR;同时给 --save-root 也忽略它。与 --fullscreen 互斥。\n\
+     \x20   --paused/--step-to 仍可用;给 --frames N 则到帧退出,否则持续到退出/被杀。"
         .to_string()
 }

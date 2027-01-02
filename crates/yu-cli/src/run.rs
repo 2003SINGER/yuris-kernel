@@ -72,7 +72,11 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     };
     // 存档根重定向:给显式目录 = 可写(存档真落盘);
     // 缺省 = 工程根 save/(只读保护,SAVE 刷盘被拒)。
-    let save_root = args.flag("save-root").map(PathBuf::from);
+    // 诊断模式必须同时给 --diagnostic + --test-save-dir;此时用测试目录
+    // 覆盖普通 --save-root(同给也绝不触碰普通存档根)。
+    let normal_save_root = args.flag("save-root").map(PathBuf::from);
+    let diagnostic = crate::args::diagnostic_flags(&mut args)?;
+    let save_root = diagnostic.save_root_override(normal_save_root);
     // debug 语料对拍口径(DIV-L-001):官方 debug 构建 `_DEBUGMODE=1`,
     // 分支语义(如 script 20 的 debug 任务)依赖该注入。
     let debug_mode = match args.flag("debug-mode") {
@@ -128,6 +132,16 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         crate::logging::write_color_notice(file);
     }
     let mut console = yu_log::console::Console::stderr_aggregate(crate::logging::min_level(), jsonl);
+    if let Some(test_dir) = diagnostic.test_save_dir.as_deref() {
+        console.emit_host(
+            yu_log::console::HostLevel::Info,
+            "run",
+            &format!(
+                "diagnostic mode: headless, test save root={}",
+                test_dir.display()
+            ),
+        );
+    }
 
     let project = Project::discover(Path::new(&root), data.as_deref())?;
     // 数据入口决策留痕(stdout 报告行扩展;排查「行为为何不同」的第一事实)。

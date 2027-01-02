@@ -49,7 +49,7 @@ cargo test --locked -p yu-backend-wgpu --test wgpu -- --nocapture --test-threads
 python3 tools/macos/portable.py "$GAME_FOLDER" target/fast/yu-cli --id example
 ```
 
-可用 `--icon /path/to/local.icns` 指定本地图标。应用以自身位置查找 Game 和 Save，移动时带上整个目录。双击会直接使用外层 Save，不合并 Game 内的存档。命令行运行包内的 `Contents/MacOS/Launcher --check-paths` 可打印参数。YU-RIS 的 `--smoke` 会运行 420 帧并写入日志和截图，限测试副本使用。
+可用 `--icon /path/to/local.icns` 指定本地图标。应用以自身位置查找 Game 和 Save，移动时带上整个目录。双击会直接使用外层 Save，不合并 Game 内的存档。命令行运行包内的 `Contents/MacOS/Launcher --check-paths` 可打印参数；诊断模式与严格参数见下文。
 
 同一工具可接收名为 `krkrsdl2` 的独立 Mac 二进制，实验性地加载 Game/data.xp3，指定外层 Save。打包成功只表示路径和签名可用，不能保证 Windows 插件兼容。YU-RIS 便携版会加载 [Patches 资源层](../../README.md#接入已有中文补丁)，需要支持 `--patch-dir` 的桌面运行时；窗口关闭确认还需运行时支持 `--close-label`。KiriKiri 尚未接入。
 
@@ -59,4 +59,14 @@ python3 tools/macos/portable.py "$GAME_FOLDER" target/fast/yu-cli --id example
 - `window-close.txt` 写一个脚本标签（《猫忍之心3》为 `ES.TITLE.BTN.END.ON`），启动器传 `--close-label`。该标签让窗口红叉复用游戏自己的退出确认界面；未配置时仍由脚本经 `@_WINDOW_EXEC_CLOSE=1` 弹通用 `DIALOG`。
 - `--check-paths` 只打印最终参数并退出，不打开窗口。例：《猫忍之心3》应看到 `--patch big5 --patch-dir …/Patches/common/files --font PingFang TC --font-lock --close-label ES.TITLE.BTN.END.ON`；《夏之锁》应看到 `--patch gbk --patch-dir … --font PingFang SC --font-lock`。
 
-`--smoke` 会运行 420 帧并打开真实桌面窗口，仅限已登录的 Mac 与测试副本使用。
+### 诊断模式与严格参数
+
+便携启动器的参数顺序任意：`--diagnostic`、`--smoke`、`--check-paths`、`--help`/`-h`，并忽略 Finder 的 `-psn_*`。未知旗标或多余位置参数只向 stderr 打印错误+用法，退出码 2，且在任何目录创建、NSAlert、exec 之前完成。`--check-paths` 打印最终 argv 后退出 0，不创建目录，可与 `--diagnostic`/`--smoke` 组合。`--help` 打印用法并退出 0。
+
+- `--diagnostic`：隐藏窗口、不激活前台、不弹 NSAlert；基础 `--save-root` 与 `--test-save-dir` **都**指向 `<root>/Save-test`，最终 argv 中不出现 `<root>/Save`。运行前只创建/检查 `Save-test`（以及日志目录），不创建也不检查普通 `Save`。`--check-paths --diagnostic` 不创建 `Save-test`。
+- `--smoke`：隐含 `--diagnostic`，保留 `--frames 420 --no-sound --frame-stats <logs>/frames.csv --shot <logs>/last.png`；输出到 logs 目录（有相邻 `Data/` 时 `Data/portable/logs/<bundle-id>/`，否则 `~/Library/Logs/PortableGames/`），不打开可见窗口、不使用用户 Save。
+- 诊断/冒烟/`--check-paths` 下的加载或运行错误只写 stderr 退出，不弹窗；普通模式保留原有 NSAlert 行为。
+- 引擎侧 `--diagnostic` 必须与 `--test-save-dir DIR` 成对（空格或 `=` 均可）；缺一为 usage error（退出码 2）。诊断时即使同时传普通 `--save-root` 也只写测试目录；desktop 隐藏窗口且禁止 `--fullscreen`。隐藏窗口的 swapchain 可能被系统报 occluded，宿主关闭 redraw-reuse 并走离屏渲染，仍会 tick/渲染/写日志与截图（`presents=0` 属预期）。`--frames N` 到帧退出，不带则持续运行到被杀/脚本退出。
+- 通用 `YU-RIS.app` 的 [Launcher.swift](Launcher.swift) 同样拒绝未知旗标/多余位置参数（stderr + 退出码 2）；无参双击与单绝对路径用法不变。
+
+`Portable.swift` 的 KiriKiri 分支本次未接入 `--diagnostic`/`--smoke`；传这两个参数会按不支持报错退出。KiriKiri 使用自己的启动器与诊断实现。

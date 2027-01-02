@@ -47,8 +47,21 @@ func run(_ project: URL) throws {
 }
 
 let args = CommandLine.arguments
-let direct = args.count == 2 && args[1].hasPrefix("/")
-if let project = direct ? URL(fileURLWithPath: args[1]) : (bundledGame ?? chooseProject()) {
+// Strict CLI: no argument (Finder double-click) or one absolute project path.
+// Ignore Finder's -psn_*; reject unknown flags/extra positionals before any
+// AppKit panel or child process (stderr + exit 2, no NSAlert).
+let rawArgs = Array(args.dropFirst()).filter { !$0.hasPrefix("-psn_") }
+var directProject: URL?
+if rawArgs.isEmpty {
+    directProject = nil
+} else if rawArgs.count == 1 && rawArgs[0].hasPrefix("/") {
+    directProject = URL(fileURLWithPath: rawArgs[0])
+} else {
+    fputs("错误: 未知参数或多余位置参数\n用法: YU-RIS [项目绝对路径]\n", stderr)
+    exit(2)
+}
+let direct = directProject != nil
+if let project = directProject ?? (bundledGame ?? chooseProject()) {
     do {
         try run(project)
     } catch {
