@@ -143,6 +143,11 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     }
     // 运行时翻译文件(与 headless 同一键)。
     let translate = args.flag("translate").map(PathBuf::from);
+    // 窗口关闭按钮的游戏原生确认入口(单作 Patches 配置;见 README)。
+    let window_close_label = args
+        .flag("close-label")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     // 宿主默认字体(与 headless 同一套 `font_options`:family 或字体文件)。
     let font_arg = args.flag("font");
     // 旧行为保留:--font 也锁死脚本/游戏内字体选择(诊断用)。
@@ -273,6 +278,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // GPU 上下文由宿主自建(桌面不注入,走引擎内默认创建)。
         gpu_context: None,
         save_root,
+        window_close_label,
         // 桌面宿主:启动时预枚举系统字体,避免第一次打开テキスト页签
         // 付 ~130ms 的 fontdb 枚举(实测)。
         warm_text: true,
@@ -453,6 +459,7 @@ fn usage() -> String {
      \x20      [--backend wgpu] [--title TEXT] [--width N] [--height N] [--fps N(>60 关 vsync)]\n\
      \x20      [--frames N] [--shot PNG] [--fullscreen] [--pixel] [--debug-ui[=PANELS]]\n\
      \x20      [--no-sound] [--script case.json] [--save-root DIR] [--patch-dir DIR]... [--patch MODE]\n\
+     \x20      [--close-label LABEL]\n\
      \x20      [--log-file PATH] [--frame-stats CSV] [--fps-monitor] [--profile-frames 1,4,340] [--pump-cap N]\n\
      \x20      [--present-mode autovsync|autonosync|fifo|mailbox|immediate]\n\
      \x20      [--spike-log PATH] [--spike-ms 20] [--max-step-ms N] [--fixed-step]\n\

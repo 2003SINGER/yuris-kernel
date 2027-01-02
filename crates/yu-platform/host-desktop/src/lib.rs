@@ -1496,7 +1496,7 @@ impl App {
                         }
                         CloseAction::SignalEngine => {
                             host_line!(
-                                "yu-desktop: script frame={} close #{} → @_WINDOW_EXEC_CLOSE=1",
+                                "yu-desktop: script frame={} close #{} → request_window_close (native label or @_WINDOW_EXEC_CLOSE=1)",
                                 item.frame,
                                 self.close_requests
                             );
@@ -2937,7 +2937,7 @@ impl ApplicationHandler for App {
                     }
                     CloseAction::SignalEngine => {
                         self.engine.request_window_close();
-                        host_line!("yu-desktop: close requested → @_WINDOW_EXEC_CLOSE=1");
+                        host_line!("yu-desktop: close requested → request_window_close (native label or @_WINDOW_EXEC_CLOSE=1)");
                     }
                 }
             }

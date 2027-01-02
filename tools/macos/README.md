@@ -51,4 +51,12 @@ python3 tools/macos/portable.py "$GAME_FOLDER" target/fast/yu-cli --id example
 
 可用 `--icon /path/to/local.icns` 指定本地图标。应用以自身位置查找 Game 和 Save，移动时带上整个目录。双击会直接使用外层 Save，不合并 Game 内的存档。命令行运行包内的 `Contents/MacOS/Launcher --check-paths` 可打印参数。YU-RIS 的 `--smoke` 会运行 420 帧并写入日志和截图，限测试副本使用。
 
-同一工具可接收名为 `krkrsdl2` 的独立 Mac 二进制，实验性地加载 Game/data.xp3，指定外层 Save。打包成功只表示路径和签名可用，不能保证 Windows 插件兼容。YU-RIS 便携版会加载 [Patches 资源层](../../README.md#接入已有中文补丁)，需要支持 `--patch-dir` 的桌面运行时。KiriKiri 尚未接入。
+同一工具可接收名为 `krkrsdl2` 的独立 Mac 二进制，实验性地加载 Game/data.xp3，指定外层 Save。打包成功只表示路径和签名可用，不能保证 Windows 插件兼容。YU-RIS 便携版会加载 [Patches 资源层](../../README.md#接入已有中文补丁)，需要支持 `--patch-dir` 的桌面运行时；窗口关闭确认还需运行时支持 `--close-label`。KiriKiri 尚未接入。
+
+启动器按 `common → macos` 读 `Patches/<层>/encoding.txt` 与 `window-close.txt`（后者最后声明生效，路径必须留在 `Patches/` 内）：
+
+- `encoding.txt` 写 `gbk` 时使用 `PingFang SC`，写 `big5`/`cp950` 时使用 `PingFang TC`，并追加 `--font-lock`；同时通过 `--patch-dir` 挂载同层 `files/`。
+- `window-close.txt` 写一个脚本标签（《猫忍之心3》为 `ES.TITLE.BTN.END.ON`），启动器传 `--close-label`。该标签让窗口红叉复用游戏自己的退出确认界面；未配置时仍由脚本经 `@_WINDOW_EXEC_CLOSE=1` 弹通用 `DIALOG`。
+- `--check-paths` 只打印最终参数并退出，不打开窗口。例：《猫忍之心3》应看到 `--patch big5 --patch-dir …/Patches/common/files --font PingFang TC --font-lock --close-label ES.TITLE.BTN.END.ON`；《夏之锁》应看到 `--patch gbk --patch-dir … --font PingFang SC --font-lock`。
+
+`--smoke` 会运行 420 帧并打开真实桌面窗口，仅限已登录的 Mac 与测试副本使用。

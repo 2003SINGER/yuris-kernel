@@ -49,6 +49,30 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
     // 运行时翻译文件(与 run/serve/desktop 同一键;case 的期望哈希需按
     // 翻译后的画面重新生成)。
     let translate = args.flag("translate").map(PathBuf::from);
+    // 补丁编码(与 run/desktop 同一键):显式测试 GBK/Big5 等补丁路线;
+    // 缺省 auto = 与正式启动相同的自动判定。
+    let patch = match args.flag("patch") {
+        Some(value) => yu_engine::patch::PatchSelection::parse(&value)
+            .map_err(|d| Failure::usage(format!("--patch: {d}")))?,
+        None => yu_engine::patch::PatchSelection::default(),
+    };
+    // 散装资源补丁层(与 run/desktop 同一键,可重复;后层优先)。
+    let mut patch_dirs = Vec::new();
+    while let Some(path) = args.flag("patch-dir") {
+        if path.is_empty() {
+            return Err(Failure::usage("--patch-dir requires a directory"));
+        }
+        patch_dirs.push(PathBuf::from(path));
+    }
+    // 窗口关闭按钮的游戏原生确认入口(与 desktop 同一键;测试用
+    // `inputs[].button = "WINDOW_CLOSE"` 触发宿主关闭事件,不产生系统事件)。
+    let close_label = args
+        .flag("close-label")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    // 字体(与 run/desktop 同一键):验证 GBK/Big5 补丁所需的中文字体。
+    let font_arg = args.flag("font");
+    let font_lock = crate::args::switch_flag(&mut args, "font-lock")?;
     // 渲染/诊断参数(与 run/serve/bench 同一套旗标)。
     let host = crate::args::HostTuning::from_args(&mut args)?;
     // case 专属诊断(原 YURIS_CASE_* 环境变量)。
@@ -99,7 +123,11 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         ));
     }
 
-    let project = Project::discover(Path::new(&root), data.as_deref())?;
+    let mut project = Project::discover(Path::new(&root), data.as_deref())?;
+    for dir in patch_dirs {
+        project.add_patch_dir(dir);
+    }
+    let (font, font_bytes) = crate::args::font_options(project.root(), font_arg)?;
     let mut files = list_cases(&cases_dir)?;
     if let Some(name) = &only {
         files.retain(|path| case_name(path) == *name);
@@ -120,6 +148,11 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
             update,
             debug_mode,
             translate.as_ref(),
+            patch,
+            close_label.as_deref(),
+            font.clone(),
+            font_bytes.clone(),
+            font_lock,
             &host,
             &diag,
         ) {
@@ -197,6 +230,10 @@ struct CaseSpec {
     /// 存档域用例:save 根重定向到 `target/tmp/save-cases/<名>`
     /// (可写;每轮清空重建),并在 expect 里支持 `save_state_sha256`。
     save: bool,
+    /// 显式存档根(用于「独立测试存档副本」回归;相对路径按当前工作
+    /// 目录解析)。给了它就不再清空/重建,也不走 `save` 的 target 重定向;
+    /// 调用方负责提供副本,绝不指向玩家原档。
+    save_root: Option<PathBuf>,
     expect: Expect,
 }
 
@@ -322,6 +359,11 @@ fn parse_case(path: &Path) -> CliResult<CaseSpec> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let save = value.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+    let save_root = value
+        .get("save_root")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
     let backend = match value.get("backend").and_then(|v| v.as_str()) {
         Some("wgpu") => Backend::Wgpu,
         _ => Backend::Wgpu,
@@ -361,6 +403,7 @@ fn parse_case(path: &Path) -> CliResult<CaseSpec> {
         backend,
         inputs,
         save,
+        save_root,
         expect: Expect::from_value(value.get("expect")),
     })
 }
@@ -408,39 +451,57 @@ fn run_case(
     update: bool,
     debug_mode: bool,
     translate: Option<&PathBuf>,
+    patch: yu_engine::patch::PatchSelection,
+    close_label: Option<&str>,
+    font: yu_engine::engine::FontChoice,
+    font_bytes: Vec<Vec<u8>>,
+    font_lock: bool,
     host: &crate::args::HostTuning,
     diag: &CaseDiag,
 ) -> CliResult<bool> {
     let spec = parse_case(path)?;
     // 存档域用例:save 根重定向到 target/tmp(产物只进 target/tmp,
     // 语料工程目录永不落盘;每轮清空重建保证确定性)。
-    let save_root = spec.save.then(|| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("crates/yu-cli -> workspace root")
-            .join("target/tmp/save-cases")
-            .join(&spec.name)
-    });
+    let explicit_save = spec.save_root.is_some();
+    let save_root = if let Some(explicit) = spec.save_root.clone() {
+        std::fs::create_dir_all(&explicit).map_err(|e| {
+            Failure::runtime(format!("创建 save 根 {} 失败: {e}", explicit.display()))
+        })?;
+        Some(explicit)
+    } else if spec.save {
+        Some(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("crates/yu-cli -> workspace root")
+                .join("target/tmp/save-cases")
+                .join(&spec.name),
+        )
+    } else {
+        None
+    };
     if let Some(dir) = &save_root {
-        let _ = std::fs::remove_dir_all(dir);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| Failure::runtime(format!("创建 save 根 {} 失败: {e}", dir.display())))?;
-        // 播种:官方 .sd 快照(若已快照到 target/tmp/yssd-corpus)复制进
-        // save 根,让槽表事实进入 save_state_sha256。快照缺失时留空
-        // (摘要只覆盖事件计数,同样确定性)。
-        let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("crates/yu-cli -> workspace root")
-            .join("target/tmp/yssd-corpus");
-        if let Ok(entries) = std::fs::read_dir(&seed) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|e| e.to_str()) == Some("sd") {
-                    let target = dir.join(entry.file_name());
-                    std::fs::copy(entry.path(), &target).map_err(|e| {
-                        Failure::runtime(format!("播种 {} 失败: {e}", entry.path().display()))
-                    })?;
+        if !explicit_save {
+            let _ = std::fs::remove_dir_all(dir);
+            std::fs::create_dir_all(dir).map_err(|e| {
+                Failure::runtime(format!("创建 save 根 {} 失败: {e}", dir.display()))
+            })?;
+            // 播种:官方 .sd 快照(若已快照到 target/tmp/yssd-corpus)复制进
+            // save 根,让槽表事实进入 save_state_sha256。快照缺失时留空
+            // (摘要只覆盖事件计数,同样确定性)。
+            let seed = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .expect("crates/yu-cli -> workspace root")
+                .join("target/tmp/yssd-corpus");
+            if let Ok(entries) = std::fs::read_dir(&seed) {
+                for entry in entries.flatten() {
+                    if entry.path().extension().and_then(|e| e.to_str()) == Some("sd") {
+                        let target = dir.join(entry.file_name());
+                        std::fs::copy(entry.path(), &target).map_err(|e| {
+                            Failure::runtime(format!("播种 {} 失败: {e}", entry.path().display()))
+                        })?;
+                    }
                 }
             }
         }
@@ -452,6 +513,11 @@ fn run_case(
         debug_mode,
         save_root: save_root.clone(),
         translate: translate.cloned(),
+        patch,
+        window_close_label: close_label.map(str::to_string),
+        font,
+        font_bytes,
+        font_lock,
         // golden/用例必须保持严格校验,不能继承 auto 的宽松回退。
         compat: yu_engine::engine::CompatMode::Strict,
         ..EngineOptions::default()
@@ -495,6 +561,19 @@ fn run_case(
     for _ in 0..spec.frames {
         let started = timing.then(std::time::Instant::now);
         let rendered = engine.tick()?;
+        // 窗口关闭请求(宿主 WindowEvent::CloseRequested 的离屏等价物):
+        // 只发引擎事件,不产生系统级输入/窗口;用于验证 `--close-label`
+        // 是否走游戏原生确认、以及旧语义的回退行为。
+        if spec
+            .inputs
+            .iter()
+            .any(|input| {
+                input.button.eq_ignore_ascii_case("WINDOW_CLOSE")
+                    && input.frame as u32 == ticks
+            })
+        {
+            engine.request_window_close();
+        }
         engine_tick_total += rendered.report.tick_ms;
         engine_render_total += rendered.report.render_ms;
         if timing {

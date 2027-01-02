@@ -507,6 +507,45 @@ fn detect_route(project: &Project) -> Result<PatchProfile, Failure> {
         return Ok(profile);
     }
 
+    // v555 的静态 lead 表只存在于部分构建。没有表的发行版(例如
+    // 《貓忍之心3》官方繁中版 `nekonin3.exe`)不能用 exe 判编码;此时
+    // 用**外置剧本正文**自证:整池 `scenario/*.txt` 只有一种双字节编码
+    // 能解出干净的中文/日文散文时采用它,否则不猜(交回后续 UTF-8
+    // 字面量判定与默认 CP932)。
+    if let Some((codec, evidence)) = detect_v555_scenario_codec(project) {
+        let profile = match codec {
+            Codec::Big5 => PatchProfile {
+                kind: PatchKind::Big5,
+                execution: Codec::Big5,
+                text_default: Codec::Big5,
+                name: Codec::Cp932,
+                source: PatchSource::Heuristic,
+                evidence: vec![evidence],
+                ..PatchProfile::default()
+            },
+            Codec::Gbk => PatchProfile {
+                kind: PatchKind::Gbk,
+                execution: Codec::Gbk,
+                text_default: Codec::Gbk,
+                name: Codec::Cp932,
+                source: PatchSource::Heuristic,
+                evidence: vec![evidence],
+                ..PatchProfile::default()
+            },
+            Codec::Utf8 => PatchProfile {
+                kind: PatchKind::Utf8,
+                execution: Codec::Utf8,
+                text_default: Codec::Utf8,
+                name: Codec::Cp932,
+                source: PatchSource::Heuristic,
+                evidence: vec![evidence],
+                ..PatchProfile::default()
+            },
+            _ => return Ok(PatchProfile::default()),
+        };
+        return Ok(profile);
+    }
+
     // 非 v555 的本地化定制构建(0.481/0.494 等):exe 静态表不参与探测,
     // 旧行为是直接退回默认 CP932 —— 于是 UTF-8 构建的正文/UI 字面量按
     // CP932 解码成乱码,`es_first` 等入口脚本的 `PRODUCT` 也取不到值。
@@ -528,6 +567,211 @@ fn detect_route(project: &Project) -> Result<PatchProfile, Failure> {
     }
 
     Ok(PatchProfile::default())
+}
+
+/// v555 外置剧本正文的编码自证(`None` = 证据不足/有歧义)。
+///
+/// 数据源:`scenario` 目录(变体 `base`;`sc_*_scenario` 是固定 GBK/Big5
+/// 的变体,不参与)。只在精确 `ysc_version == 555` 且 exe 静态表缺席时
+/// 调用;旧版工程不受影响。
+///
+/// 判据(见 [`scenario_codec_probe`]):Big5 / GBK 两个中文候选里**唯一**
+/// 一个能把整池正文解成「非法字节少、无半角假名/PUA/谚文噪声、汉字+中文
+/// 标点占主导」的编码才算证据;CP932 能干净解成日文散文、或两个中文候选
+/// 同时成立时一律不猜(默认 CP932)。证据不足同样不猜。
+fn detect_v555_scenario_codec(project: &Project) -> Option<(Codec, String)> {
+    let version = project.ysc_version()?;
+    if !yu_rt::semantics::SemanticProfile::from_yscm_version(version).is_v555() {
+        return None;
+    }
+    const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_FILES: usize = 128;
+    let source = project.open_source().ok()?;
+    let mut dirs = Vec::new();
+    crate::export::find_scenario_dirs(source.as_ref(), &[], "", 0, None, &mut dirs).ok()?;
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut samples: Vec<Vec<u8>> = Vec::new();
+    let mut total = 0usize;
+    for (display, dir_bytes) in &dirs {
+        let leaf = display.rsplit('/').next().unwrap_or(display);
+        if !leaf.eq_ignore_ascii_case("scenario") {
+            continue;
+        }
+        let mut files = Vec::new();
+        crate::export::walk_files(source.as_ref(), dir_bytes, display, 0, &mut files).ok()?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, key_bytes) in files {
+            if samples.len() >= MAX_FILES || total >= MAX_TOTAL_BYTES {
+                break;
+            }
+            let Ok(key) = LookupKey::new(&key_bytes, CODEC) else {
+                continue;
+            };
+            let Ok(data) = source.open(&key) else {
+                continue;
+            };
+            // 纯 ASCII 文件(英文脚本、空文件)没有编码证据,跳过。
+            if !data.iter().any(|byte| *byte >= 0x80) {
+                continue;
+            }
+            let take = data.len().min(MAX_TOTAL_BYTES - total);
+            if take == 0 {
+                break;
+            }
+            total += take;
+            samples.push(data[..take].to_vec());
+        }
+    }
+    if samples.is_empty() {
+        return None;
+    }
+    scenario_codec_probe(&samples)
+}
+
+/// 一次编码在剧本正文采样上的构成统计。
+#[derive(Clone, Copy, Debug, Default)]
+struct ProseStats {
+    total: usize,
+    illegal: usize,
+    non_ascii: usize,
+    han: usize,
+    kana: usize,
+    half_kana: usize,
+    pua: usize,
+    hangul: usize,
+    punct: usize,
+}
+
+impl ProseStats {
+    fn ratio(&self, n: usize) -> f64 {
+        if self.non_ascii == 0 {
+            0.0
+        } else {
+            n as f64 * 100.0 / self.non_ascii as f64
+        }
+    }
+
+    fn illegal_pct(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.illegal as f64 * 100.0 / self.total as f64
+        }
+    }
+}
+
+fn prose_stats(codec: Codec, samples: &[Vec<u8>]) -> ProseStats {
+    let mut stats = ProseStats::default();
+    for sample in samples {
+        stats.total += sample.len();
+        let (chars, invalid) = codec.decode_lossy(sample);
+        stats.illegal += invalid;
+        for ch in chars {
+            let cp = ch as u32;
+            if cp < 0x80 {
+                continue;
+            }
+            stats.non_ascii += 1;
+            match cp {
+                0x3400..=0x9FFF | 0x20000..=0x2FA1F => stats.han += 1,
+                0x3041..=0x30FF => stats.kana += 1,
+                0xFF61..=0xFF9F => stats.half_kana += 1,
+                0xE000..=0xF8FF | 0xF0000..=0x10FFFF => stats.pua += 1,
+                0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F => stats.hangul += 1,
+                _ if matches!(
+                    ch,
+                    '，' | '。' | '、' | '；' | '：' | '！' | '？' | '「' | '」' | '『' | '』'
+                        | '【' | '】' | '（' | '）' | '〈' | '〉' | '《' | '》' | '…' | '—' | '．'
+                        | '·' | '～' | '／' | '・' | 'ー' | '〜' | '＆' | '＠' | '＃' | '％'
+                ) => stats.punct += 1,
+                _ => {}
+            }
+        }
+    }
+    stats
+}
+
+/// 干净的 CJK 散文(Big5/GBK):非法字节 ≤0.5%,半角假名 ≤2%,PUA/谚文
+/// ≤1%/2%,假名 ≤10%(中文正文),汉字+中文标点 ≥80%。
+fn clean_cjk_prose(s: &ProseStats) -> bool {
+    const MIN_NON_ASCII: usize = 256;
+    s.non_ascii >= MIN_NON_ASCII
+        && s.illegal * 200 <= s.total
+        && s.half_kana * 50 <= s.non_ascii
+        && s.pua * 100 <= s.non_ascii
+        && s.hangul * 50 <= s.non_ascii
+        && s.kana * 10 <= s.non_ascii
+        && (s.han + s.punct) * 100 >= s.non_ascii * 80
+}
+
+/// 干净的日文散文(CP932):非法字节 ≤0.5%,半角假名 ≤2%,PUA ≤1%,
+/// 假名+汉字+日文标点 ≥80%。只用于「不误判」:成立时保持默认 CP932。
+fn clean_japanese_prose(s: &ProseStats) -> bool {
+    const MIN_NON_ASCII: usize = 256;
+    s.non_ascii >= MIN_NON_ASCII
+        && s.illegal * 200 <= s.total
+        && s.half_kana * 50 <= s.non_ascii
+        && s.pua * 100 <= s.non_ascii
+        && (s.kana + s.han + s.punct) * 100 >= s.non_ascii * 80
+}
+
+/// 外置剧本正文 → 唯一可信编码。纯函数,单测直接喂合成样本。
+fn scenario_codec_probe(samples: &[Vec<u8>]) -> Option<(Codec, String)> {
+    let utf8_valid = samples.iter().all(|sample| std::str::from_utf8(sample).is_ok());
+    let utf8 = prose_stats(Codec::Utf8, samples);
+    if utf8_valid && utf8.non_ascii >= 256 {
+        return Some((
+            Codec::Utf8,
+            format!(
+                "heuristic: v555 base scenario prose is valid UTF-8 ({} files, {} non-ASCII chars) -> utf8",
+                samples.len(),
+                utf8.non_ascii
+            ),
+        ));
+    }
+    let cp932 = prose_stats(Codec::Cp932, samples);
+    let gbk = prose_stats(Codec::Gbk, samples);
+    let big5 = prose_stats(Codec::Big5, samples);
+    if clean_japanese_prose(&cp932) {
+        // 默认即 CP932;返回 None 让 detect_route 走既有路径。
+        return None;
+    }
+    let big5_clean = clean_cjk_prose(&big5);
+    let gbk_clean = clean_cjk_prose(&gbk);
+    let (codec, chosen) = match (big5_clean, gbk_clean) {
+        (true, false) => (Codec::Big5, big5),
+        (false, true) => (Codec::Gbk, gbk),
+        _ => return None,
+    };
+    Some((
+        codec,
+        format!(
+            "heuristic: v555 base scenario prose decodes cleanly only as {} \
+             ({} files, {} bytes, {} non-ASCII chars; illegal%: big5={:.2} gbk={:.2} cp932={:.2}; \
+             halfwidth-kana%: big5={:.1} gbk={:.1} cp932={:.1}; han+punct%: big5={:.1} gbk={:.1} \
+             cp932={:.1}; kana%: big5={:.1} gbk={:.1} cp932={:.1}; pua%: big5={:.1} gbk={:.1} \
+             cp932={:.1})",
+            codec.as_str(),
+            samples.len(),
+            chosen.total,
+            chosen.non_ascii,
+            big5.illegal_pct(),
+            gbk.illegal_pct(),
+            cp932.illegal_pct(),
+            big5.ratio(big5.half_kana),
+            gbk.ratio(gbk.half_kana),
+            cp932.ratio(cp932.half_kana),
+            big5.ratio(big5.han + big5.punct),
+            gbk.ratio(gbk.han + gbk.punct),
+            cp932.ratio(cp932.han + cp932.punct),
+            big5.ratio(big5.kana),
+            gbk.ratio(gbk.kana),
+            cp932.ratio(cp932.kana),
+            big5.ratio(big5.pua),
+            gbk.ratio(gbk.pua),
+            cp932.ratio(cp932.pua),
+        ),
+    ))
 }
 
 /// 脚本字面量采样 → UTF-8 证据(`None` = 不是 UTF-8 或样本不足)。
@@ -1670,5 +1914,152 @@ mod static_codec_scan_tests {
         assert_eq!(script_id_of_name(b"ysc.ybn"), None);
         assert_eq!(script_id_of_name(b"yst273.ybn"), None);
         assert_eq!(script_id_of_name(b"yst00a73.ybn"), None);
+    }
+}
+
+#[cfg(test)]
+mod scenario_codec_tests {
+    use super::*;
+
+    const BIG5_TEXT: &str = "這是一個測試，我們要確認繁體中文的劇本內容是否能正確辨識。\
+        你覺得怎麼樣？「之前的騷動才剛停歇，這次又不知道惹上什麼麻煩」\
+        【奈知】（技巧還真是熟練，她也是斬擊強化系的嗎……）";
+    const GBK_TEXT: &str = "这是一个测试，我们要确认简体中文的剧本内容是否能正确识别。\
+        你觉得怎么样？「之前的骚动才刚停歇，这次又不知道惹上什么麻烦」\
+        【奈知】（技巧还真是熟练，她也是斩击强化系的吗……）";
+    const CP932_TEXT: &str = "これは日本語のテストです。猫忍のシナリオを正しく表示するために、\
+        文字コードを確認します。「ちょっと待って、それは本当ですか？」と彼女は言った。";
+
+    fn encoded(codec: Codec, text: &str, repeat: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..repeat {
+            bytes.extend(codec.encode(text, b"synthetic").unwrap());
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes
+    }
+
+    #[test]
+    fn big5_scenario_prose_is_detected() {
+        let samples = vec![encoded(Codec::Big5, BIG5_TEXT, 4)];
+        let (codec, evidence) = scenario_codec_probe(&samples).expect("Big5 证据");
+        assert_eq!(codec, Codec::Big5);
+        assert!(evidence.contains("only as big5"), "{evidence}");
+    }
+
+    #[test]
+    fn gbk_scenario_prose_is_detected() {
+        let samples = vec![encoded(Codec::Gbk, GBK_TEXT, 4)];
+        let (codec, evidence) = scenario_codec_probe(&samples).expect("GBK 证据");
+        assert_eq!(codec, Codec::Gbk);
+        assert!(evidence.contains("only as gbk"), "{evidence}");
+    }
+
+    #[test]
+    fn japanese_scenario_keeps_default_cp932() {
+        // CP932 能干净解成日文散文:不猜成中文编码(即使 GBK 也能解出汉字)。
+        let samples = vec![encoded(Codec::Cp932, CP932_TEXT, 4)];
+        assert_eq!(scenario_codec_probe(&samples), None);
+    }
+
+    #[test]
+    fn utf8_scenario_prose_is_detected() {
+        let samples = vec![BIG5_TEXT.repeat(4).into_bytes()];
+        let (codec, evidence) = scenario_codec_probe(&samples).expect("UTF-8 证据");
+        assert_eq!(codec, Codec::Utf8);
+        assert!(evidence.contains("valid UTF-8"), "{evidence}");
+    }
+
+    #[test]
+    fn ascii_only_or_tiny_samples_do_not_guess() {
+        let ascii = b"\\LC(\"Hello world\")\r\n".repeat(64);
+        assert_eq!(scenario_codec_probe(&[ascii]), None);
+        // 非 ASCII 不足 256 字:样本不足,不猜。
+        let tiny = Codec::Big5
+            .encode("這是一個測試，我們要確認。", b"tiny")
+            .unwrap();
+        assert_eq!(scenario_codec_probe(&[tiny]), None);
+    }
+
+    #[test]
+    fn one_stray_cp932_line_does_not_hide_big5_prose() {
+        // 对应真实语料:`start.txt` 里混了一行 CP932「あいうえお」,
+        // 但整池仍是 Big5 繁中正文(非法字节远低于 0.5%)。
+        let mut sample = encoded(Codec::Big5, BIG5_TEXT, 8);
+        sample.extend(Codec::Cp932.encode("あいうえお", b"stray").unwrap());
+        let (codec, _) = scenario_codec_probe(&[sample]).expect("Big5 证据");
+        assert_eq!(codec, Codec::Big5);
+    }
+
+    fn synthetic_555_scenario(
+        tag: &str,
+        scenario: Option<(&str, Codec, &str)>,
+    ) -> (Project, PathBuf) {
+        let base = std::env::var_os("YURIS_TEST_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp")
+            });
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!("yu-patch-scenario-{tag}-{}-{unique}", std::process::id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(data.join("ysbin")).unwrap();
+        let mut header = b"YSCM".to_vec();
+        header.extend_from_slice(&555u32.to_le_bytes());
+        std::fs::write(data.join("ysbin/ysc.ybn"), header).unwrap();
+        if let Some((file, codec, text)) = scenario {
+            let dir = data.join("scenario");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(file), encoded(codec, text, 4)).unwrap();
+        }
+        let project = Project::discover(&root, None).unwrap();
+        (project, root)
+    }
+
+    #[test]
+    fn auto_profile_uses_scenario_evidence_for_v555_without_exe_table() {
+        let (project, root) =
+            synthetic_555_scenario("big5", Some(("01.txt", Codec::Big5, BIG5_TEXT)));
+        let profile = detect(&project).unwrap();
+        assert_eq!(profile.kind, PatchKind::Big5);
+        assert_eq!(profile.execution, Codec::Big5);
+        assert_eq!(profile.text_default, Codec::Big5);
+        assert_eq!(profile.name, Codec::Cp932, "资源名仍按 CP932");
+        assert_eq!(profile.source, PatchSource::Heuristic);
+        assert!(
+            profile.evidence.iter().any(|e| e.contains("v555 base scenario")),
+            "{:?}",
+            profile.evidence
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_profile_keeps_cp932_for_japanese_or_empty_scenario() {
+        let (project, root) =
+            synthetic_555_scenario("jp", Some(("01.txt", Codec::Cp932, CP932_TEXT)));
+        let profile = detect(&project).unwrap();
+        assert_eq!(profile.kind, PatchKind::Original);
+        assert_eq!(profile.source, PatchSource::Default);
+        let _ = std::fs::remove_dir_all(&root);
+
+        let (project, root) = synthetic_555_scenario("none", None);
+        let profile = detect(&project).unwrap();
+        assert_eq!(profile.kind, PatchKind::Original);
+        assert_eq!(profile.source, PatchSource::Default);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_cli_patch_still_wins_over_scenario_probe() {
+        let (project, root) =
+            synthetic_555_scenario("cli", Some(("01.txt", Codec::Big5, BIG5_TEXT)));
+        let profile = PatchSelection::parse("original").unwrap().profile(&project).unwrap();
+        assert_eq!(profile.kind, PatchKind::Original);
+        assert_eq!(profile.source, PatchSource::Cli);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

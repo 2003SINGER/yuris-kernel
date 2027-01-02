@@ -2303,6 +2303,47 @@ impl Vm {
         self.set_window_exec("CLOSE", 1);
     }
 
+    /// 以独立任务跳到全局标签(宿主侧窗口关闭确认入口;`--close-label`)。
+    ///
+    /// 与 `TASK[#=标签]` 新建任务的语义一致:新建 `ExecState`、按标签的
+    /// 脚本号/组号播种,优先级 1。标签不存在或脚本装载失败返回 `false`
+    /// (调用方回退 `@_WINDOW_EXEC_CLOSE` 旧语义)。任务已存在时不重复
+    /// 播种(重复关闭由宿主 `close_requests` 计数兜底强制退出)。
+    ///
+    /// 仅用于「复用游戏自己脚本里的退出确认界面」:是否确认、按钮如何
+    /// 响应、确认后如何退出全部由该标签所在脚本决定,引擎不多画 UI。
+    pub fn invoke_label_task(&mut self, label_name: &[u8], task_id: &str) -> bool {
+        if task_id.is_empty() {
+            return false;
+        }
+        let Some(label) = self.find_label_target(label_name) else {
+            return false;
+        };
+        if self.exec.contains_key(task_id) || self.scheduler.find_by_id(task_id).is_some() {
+            return true;
+        }
+        if self.cached_script_groups(label.script_id).is_none()
+            && self.ensure_script(label.script_id).is_err()
+        {
+            return false;
+        }
+        let seed = crate::task::TaskSeed {
+            id: task_id.to_string(),
+            script_id: label.script_id,
+            pc: label.pc,
+            enabled: true,
+            active: true,
+            priority: 1,
+            main: false,
+        };
+        self.exec.insert(
+            task_id.to_string(),
+            Box::new(ExecState::new(label.script_id, label.pc)),
+        );
+        self.scheduler.spawn(seed);
+        true
+    }
+
     /// 宿主要求的最大化状态(与 `request_window_close` 同型)。
     pub fn request_window_maximize(&mut self) {
         self.set_window_exec("MAX", 1);

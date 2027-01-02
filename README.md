@@ -22,9 +22,9 @@ New-Item -ItemType Directory -Force -Path $save | Out-Null
 & .\target\release\yu-cli.exe run $game --mode desktop --backend wgpu --save-root $save
 ```
 
-[桌面参数实现](crates/yu-cli/src/desktop.rs)中，`--patch` 选择文本编码。单个翻译文件可用 `--translate <文件绝对路径>`，启动器应先选出最终文件。桌面模式可重复传入 `--patch-dir` 挂载散装资源。Windows 不要照搬 Mac 的 Metal 参数。
+[桌面参数实现](crates/yu-cli/src/desktop.rs)中，`--patch` 选择文本编码。单个翻译文件可用 `--translate <文件绝对路径>`，启动器应先选出最终文件。桌面模式可重复传入 `--patch-dir` 挂载散装资源。`--close-label LABEL` 可让窗口关闭按钮改走游戏脚本自己的确认入口（见下文《繁中发行版与窗口关闭确认》）。Windows 不要照搬 Mac 的 Metal 参数。
 
-macOS 用 [portable.py](tools/macos/portable.py) 封装单作 .app。运行 `游戏名.app/Contents/MacOS/Launcher --check-paths` 检查参数。通用 GUI 版默认存档在 Application Support。便携版已在 M3 上测试《夏之锁》和《猫忍之心3》到标题画面，跨端往返存档需单独验证。
+macOS 用 [portable.py](tools/macos/portable.py) 封装单作 .app。运行 `游戏名.app/Contents/MacOS/Launcher --check-paths` 检查参数。通用 GUI 版默认存档在 Application Support。便携版已在 M3 上离屏验证《夏之锁》繁中（GBK）启动、标题、读档与《猫忍之心3》繁中（Big5）标题、正文和窗口关闭确认；可见窗口下的实际点击与跨端往返存档仍需单独验证。
 
 ## 便携游戏目录
 
@@ -80,8 +80,45 @@ if ($codec) { $patchArgs += @('--patch', $codec) }
 
 桌面引擎依次挂载游戏资源、命令行指定的各层和运行时生成的缩略图。同名文件后层优先。`files/` 用实体文件，符号链接会被跳过。这里只覆盖引擎资源查找，不能替换宿主程序、动态库或重定向存档。要复测原版，可暂时将 `Patches` 改名并使用独立测试档。
 
-- Mac 单作启动器依次检查 `common` 和 `macos`，最后一个编码声明生效。GBK 使用苹方简体。`--check-paths` 可检查传参。
+- Mac 单作启动器依次检查 `common` 和 `macos`，最后一个编码声明生效。GBK 使用苹方简体、Big5 使用苹方繁体。`--check-paths` 可检查传参。
 - [X55 适配脚本](tools/x55/portable.sh) 针对已安装 V2 mainline3-F5、黑体和手柄管理器的 ROCKNIX 设备。复制到单作目录，命名为 `夏之锁.sh`。旧二进制缺少 `--patch-dir`，脚本在内存中合并上面三个散装目录并链接原包，退出时清理。`bash 夏之锁.sh --test` 使用隔离存档跑 60 帧。直接运行走掌机图形界面。其他设备需要先适配宿主路径。
+
+### 繁中发行版与窗口关闭确认（《猫忍之心3》）
+
+《猫忍之心3》是官方繁中版，运行时身份为 `NEKO-NIN exHeart 3` / YU-RIS `0.555`。它没有 `ysbin/` 散文件、`codecs.json`、`sjis_ext.bin` 或外部汉化补丁：编译脚本在 `pac/bn.ypf`（CP932，仅少量调试/确认题头字面量），外置剧本在 `pac/sc.ypf` 的 42 个 `scenario/*.txt`；每句台词同时有 `\LE(...)`（ASCII 英文）与 `\LC(...)`（**Big5** 繁中）。`pac/cgsys_ec.ypf` 的 `cgsys_c/` 是繁中 UI 图（`confirm/dialog_end.png` 等）。`Settings_Chinese.txt` / `Settings_English.txt` 只是 `settings.exe` 的界面文案，`yscfg.dat` 是 128 字节引擎设置，都不参与正文解码。
+
+`nekonin3.exe` 内没有其他 v555 样本那种 256 字节静态 lead 表（只有 helper `settings.exe` 有 CP932 表，按 `is_helper_exe` 排除），所以 `--patch auto` 曾退回 CP932，`\LC` 被当 CP932 解成乱码。修复采用**数据自证**而非游戏名特判：仅在精确 v555 且 exe 无静态表时，读取生效资源里的基础 `scenario/*.txt`；Big5 / GBK 中只有**唯一**一种能把整池解成干净中文散文（非法字节少、无半角假名/PUA/谚文噪声、汉字+中文标点占主导）才采用。CP932 能干净解成日文散文、两个中文候选都成立或样本不足时保持默认 CP932。资源名 codec 始终是 CP932，仅执行/显示文本 codec 切换；`--patch original|gbk|big5|...` 仍显式优先。
+
+移植 App 的 `Patches/common/` 同时声明编码，启动器才能选择中文字体：
+
+```text
+Patches/common/
+├── encoding.txt       一行 big5（UTF-8 无 BOM）
+├── window-close.txt   一行 ES.TITLE.BTN.END.ON
+└── files/             空目录即可；也可放需要覆盖的资源
+```
+
+Mac 启动器对 `big5`/`cp950` 使用苹方繁体 `PingFang TC` + `--font-lock`（`gbk` 仍用 `PingFang SC`）。不建 `Patches` 时直接 `yu-cli run Game` 也会由自动探测走 Big5，字体走 Hiragino Sans + 逐字形缺字回退。
+
+**退出确认框来源**
+
+- 标题「離開」后的「是否結束遊戲？」是**游戏自带界面**：脚本 `es_title.yst` 的 `ES.TITLE.BTN.END.ON`，画面由 `cgsys_c/confirm/` 拼成——`back.png`（全屏 77/255 暗化）、`dialog_end.png` @(354,263)、`btn_yes_off.png`/`btn_no_off.png` @(487/653,350)、`btn_next_off.png` @(642,416)。逐像素保留，不做重绘。
+- 点窗口红叉时，游戏脚本 `es_window.yst` → `es_endconf.yst` 调通用 `DIALOG`（`Confirm` / `Would you like to quit the game?`），由 `host-desktop` 的 egui `dialog_modal` 画成灰色通用弹窗——此前用户看到的「很丑」确认框来自**引擎自己的兜底界面**，不是标题那个原版框。
+- 修复：`--close-label LABEL` 让窗口关闭不再推 `@_WINDOW_EXEC_CLOSE=1`，而是用独立任务跳到该标签。`Patches/common/window-close.txt` 配 `ES.TITLE.BTN.END.ON` 后，窗口关闭直接复用游戏标题自己的繁中确认与是/否逻辑，画面与点「離開」逐像素相同。标签缺失或装载失败才回退旧 `@_WINDOW_EXEC_CLOSE=1`；其他脚本 `DIALOG`（含游戏内其他系统确认）仍走通用弹窗。
+
+离屏复现（不启窗；`--save-root` 必须指向**独立副本**）：
+
+```sh
+ROOT=/path/to/猫忍之心3
+yu-cli case "$ROOT/Game" --cases cases --case neko-close-buttons \
+  --patch big5 --patch-dir "$ROOT/Patches/common/files" \
+  --font "PingFang TC" --font-lock --close-label ES.TITLE.BTN.END.ON \
+  --shot-frames 900,1900,2620,2700
+```
+
+`case` 的 `inputs[].button = "WINDOW_CLOSE"` 只调用 `Engine::request_window_close`（等价宿主 `CloseRequested`，不产生系统事件）；`save_root` 字段可指定独立存档副本。不给 `save`/`save_root` 时 `case` 默认读写工程根 `save/`，对真实发行版务必显式给出副本。
+
+**验证摘要（离屏/隐藏）**：标题菜单与正文在 `--patch big5` 下由 OCR 读出「奈知」「之前的騷動才剛停歇，這次又不知道惹上什麼麻煩」；`--patch auto` 日志为 `kind=big5 source=heuristic`。在标题状态下，窗口关闭经 `--close-label` 得到的确认帧与点「離開」的确认帧逐字节相同（最终 App 与原始副本的 Save 下，第 1120/1140/1200 帧的解码 RGB 帧 `sha256` 均为 `08d286d911f4…`）；正文中触发则复用同一确认 UI，但背景为当前正文与场景。存档里的文字颜色等设置会改变帧哈希，因此成对比较必须在同一 Save 状态下进行。点「否」关闭后恢复正文，点「是」淡出退出。中文路径 `games/猫忍之心3` 与纯 ASCII 克隆路径跑同一用例，标题/正文/窗口关闭确认的帧 `sha256` 全部相同；内部资源名是 CP932（含 `cgsys/font/font20k/` 全角字模名），外层目录名不参与编码，故 NFC/NFD、大小写、分隔符与本次乱码/退出框无关。未在可见窗口下启动正式 App（本轮要求不占焦点），游戏内菜单退出和其他 `DIALOG` 仍待验证。
 
 ### 谁加载补丁
 

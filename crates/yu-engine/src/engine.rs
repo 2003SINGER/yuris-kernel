@@ -405,6 +405,17 @@ pub struct EngineOptions {
     /// 否则 1.0。`Some(v)` = 显式覆盖(CLI `--math3d-scale` / JSON
     /// `math3d_scale`)。见 `yu_rt::BootConfig::math3d_position_scale`。
     pub math3d_position_scale: Option<f64>,
+    /// 窗口关闭按钮的**游戏原生确认入口**(CLI `--close-label`)。
+    ///
+    /// `Some(label)` = 宿主按下窗口关闭时,不向脚本推 `@_WINDOW_EXEC_CLOSE`,
+    /// 而是以独立任务跳到该标签(脚本自带的是否结束确认界面);标签不存在或
+    /// 装载失败时回退旧语义。`None` = 旧语义(推 `@_WINDOW_EXEC_CLOSE=1`,
+    /// 由脚本决定是否 `END`)。
+    ///
+    /// 这是**单作数据**:哪些标签是退出确认属于游戏脚本;通用引擎只负责
+    /// 按标签调用(见 `tools/macos/Portable.swift` 读取的
+    /// `Patches/common/window-close.txt`)。
+    pub window_close_label: Option<String>,
     /// 宿主预建的 GPU 上下文(跨平台注入口)。
     ///
     /// `Some` = 直接用(宿主决定底层接口与回退顺序:Android 模拟器的
@@ -528,6 +539,7 @@ impl Default for EngineOptions {
             media_readonly: false,
             save_root: None,
             math3d_position_scale: None,
+            window_close_label: None,
             #[cfg(feature = "backend-wgpu")]
             gpu_context: None,
             font_bytes: Vec::new(),
@@ -3199,12 +3211,34 @@ pub(crate) fn emote_external_maps(
         }
     }
 
-    /// 宿主窗口的关闭按钮被按下:推 `@_WINDOW_EXEC_CLOSE=1` 给脚本,
-    /// 由脚本决定是否 `END`(引擎语义;不直接退出进程)。
+    /// 宿主窗口的关闭按钮被按下。
+    ///
+    /// 配置了 [`EngineOptions::window_close_label`] 时,优先跳到该标签,
+    /// 让**游戏自己的脚本**弹出原生退出确认(例如《貓忍之心3》的
+    /// `ES.TITLE.BTN.END.ON`,画面与标题「離開」的确认框完全一致);
+    /// 不推 `@_WINDOW_EXEC_CLOSE`(否则脚本还会再弹一次通用 DIALOG)。
+    /// 标签缺失/装载失败时回退旧语义:推 `@_WINDOW_EXEC_CLOSE=1`,
+    /// 由脚本决定是否 `END`(不直接退出进程)。
     pub fn request_window_close(&mut self) {
-        if let Some(vm) = self.vm.as_mut() {
-            vm.request_window_close();
+        const TASK_ID: &str = "__window_close_confirm";
+        let label = self.opts.window_close_label.clone();
+        let Some(vm) = self.vm.as_mut() else {
+            return;
+        };
+        if let Some(label) = label {
+            if vm.invoke_label_task(label.as_bytes(), TASK_ID) {
+                log::info!(
+                    target: "yu-cli::engine",
+                    "window close -> native confirm label {label}"
+                );
+                return;
+            }
+            log::warn!(
+                target: "yu-cli::engine",
+                "window close label {label} not found; fallback to @_WINDOW_EXEC_CLOSE=1"
+            );
         }
+        vm.request_window_close();
     }
 
     /// 宿主窗口的最小化按钮被按下:推 `@_WINDOW_EXEC_MIN=1` 给脚本

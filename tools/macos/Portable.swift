@@ -40,17 +40,23 @@ do {
         let patches = root.appendingPathComponent("Patches")
         let base = patches.resolvingSymlinksInPath().path + "/"
         var codec: String?
+        var closeLabel: String?
         for layer in ["common", "macos"] {
             let folder = patches.appendingPathComponent(layer)
             let files = folder.appendingPathComponent("files")
             let marker = folder.appendingPathComponent("encoding.txt")
-            for item in [files, marker] where fm.fileExists(atPath: item.path) {
+            let closeMarker = folder.appendingPathComponent("window-close.txt")
+            for item in [files, marker, closeMarker] where fm.fileExists(atPath: item.path) {
                 guard item.resolvingSymlinksInPath().path.hasPrefix(base) else {
                     fail("补丁路径越界 " + item.path)
                 }
             }
             if fm.fileExists(atPath: marker.path) {
                 codec = try String(contentsOf: marker, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if fm.fileExists(atPath: closeMarker.path) {
+                closeLabel = try String(contentsOf: closeMarker, encoding: .utf8)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
             if fm.fileExists(atPath: files.path) {
@@ -62,10 +68,22 @@ do {
         if let codec = codec {
             guard !codec.isEmpty && !codec.hasPrefix("-") else { fail("补丁编码无效") }
             args += ["--patch", codec]
-            if codec == "gbk" {
+            let lowered = codec.lowercased()
+            if ["gbk", "cp936", "gb2312"].contains(lowered) {
                 args[args.firstIndex(of: "--font")! + 1] = "PingFang SC"
                 args.append("--font-lock")
+            } else if ["big5", "cp950", "big-5"].contains(lowered) {
+                // 繁中游戏脚本:苹方繁体优先,缺字仍走逐字形回退。
+                args[args.firstIndex(of: "--font")! + 1] = "PingFang TC"
+                args.append("--font-lock")
             }
+        }
+        if let closeLabel = closeLabel {
+            guard !closeLabel.isEmpty && !closeLabel.hasPrefix("-"),
+                  !closeLabel.contains("\n"), !closeLabel.contains("\r") else {
+                fail("窗口关闭确认标签无效")
+            }
+            args += ["--close-label", closeLabel]
         }
     }
     if CommandLine.arguments.dropFirst().first == "--check-paths" {
