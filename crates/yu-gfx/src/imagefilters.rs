@@ -20,6 +20,7 @@
 //! 记为 `partial(no-manual)`。
 
 use crate::texture::Texture;
+use rayon::prelude::*;
 
 /// 取像素(越界透明)。
 fn texel(src: &[u8], w: i64, h: i64, x: i64, y: i64) -> [u8; 4] {
@@ -55,15 +56,33 @@ pub fn apply_rotation(texture: &mut Texture, degrees: i64) {
     let cy = (h as f64 - 1.0) / 2.0;
     let src = texture.rgba.clone();
     let mut out = vec![0u8; src.len()];
-    for dy in 0..h {
+    let neg_sin = -sin;
+    // 旋转是逐像素独立、逐行只读 `src` 的纯映射:大表面(动态 CG 的
+    // 1880×1920 层每帧一次,单线程 ~9ms)按行并行;每行的运算顺序与旧
+    // 单线程实现逐项一致,输出逐位不变。小图继续单线程,避免调度开销
+    // 超过旋转本身。
+    let render_row = |dy: usize, dst_row: &mut [u8]| {
+        let fy = dy as f64 - cy;
+        let sin_fy = sin * fy;
+        let cos_fy = cos * fy;
         for dx in 0..w {
             let fx = dx as f64 - cx;
-            let fy = dy as f64 - cy;
-            let sx = cos * fx + sin * fy + cx;
-            let sy = -sin * fx + cos * fy + cy;
+            let sx = (cos * fx + sin_fy) + cx;
+            let sy = (neg_sin * fx + cos_fy) + cy;
             let p = texel(&src, w, h, sx.round() as i64, sy.round() as i64);
-            let di = (dy as usize * w as usize + dx as usize) * 4;
-            out[di..di + 4].copy_from_slice(&p);
+            let di = dx as usize * 4;
+            dst_row[di..di + 4].copy_from_slice(&p);
+        }
+    };
+    let pixels = (w as usize).saturating_mul(h as usize);
+    let row_bytes = w as usize * 4;
+    if pixels >= 200_000 {
+        out.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(dy, row)| render_row(dy, row));
+    } else {
+        for (dy, row) in out.chunks_mut(row_bytes).enumerate() {
+            render_row(dy, row);
         }
     }
     texture.rgba = out;
@@ -1231,6 +1250,48 @@ mod tests {
         let mut t = base.clone();
         apply_diffusion(&mut t, 1, &mut seed);
         assert_eq!(t.rgba, base.rgba, "SET/2 = 0 ⇒ 不置换");
+    }
+
+    /// 大图(≥20 万像素,走 rayon 按行并行)的旋转必须与逐像素单线程参考
+    /// 逐位一致:行并行只切分独立行,每像素保持旧运算顺序/取整/越界采样。
+    #[test]
+    fn parallel_rotation_matches_serial_reference_bit_for_bit() {
+        let (w, h) = (448u32, 448u32); // 200704 像素,跨过并行阈值
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        let mut state = 0x1234_5678u32;
+        for _ in 0..(w * h) {
+            for channel in 0..4u8 {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                rgba.push((state >> 24) as u8);
+            }
+        }
+        let src = Texture {
+            width: w,
+            height: h,
+            rgba,
+        };
+        let mut parallel = src.clone();
+        apply_rotation(&mut parallel, 37);
+
+        // 旧实现原样(单线程、逐行、同一表达式求值顺序)。
+        let (wi, hi) = (i64::from(w), i64::from(h));
+        let deg = (37i64 % 360) as f64;
+        let (sin, cos) = deg.to_radians().sin_cos();
+        let cx = (wi as f64 - 1.0) / 2.0;
+        let cy = (hi as f64 - 1.0) / 2.0;
+        let mut expected = vec![0u8; src.rgba.len()];
+        for dy in 0..hi {
+            for dx in 0..wi {
+                let fx = dx as f64 - cx;
+                let fy = dy as f64 - cy;
+                let sx = cos * fx + sin * fy + cx;
+                let sy = -sin * fx + cos * fy + cy;
+                let p = texel(&src.rgba, wi, hi, sx.round() as i64, sy.round() as i64);
+                let di = (dy as usize * wi as usize + dx as usize) * 4;
+                expected[di..di + 4].copy_from_slice(&p);
+            }
+        }
+        assert_eq!(parallel.rgba, expected);
     }
 
     /// 手册例 23:`MERGE` 只反映上层 alpha ⇒ 上层全透明时下层不变。

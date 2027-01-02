@@ -2138,6 +2138,9 @@ fn cginfo_lint2_reads_layer_button_number() {
             1,
             vec![0, 0, 0, 0, 10, 20, 30, 0, 0, 0, 0, 255],
         );
+        // `E=0` 新图层现在延后解码,这里用可见层覆盖同一 `CG[FILE]` 装载
+        // 归一化路径;隐藏层的延后/物化语义见 `tests/lazy_asset.rs` 与
+        // `invisible_mask_onmouse_samples_own_surface_like_official`。
         gfx.consume_events(&[
             frame_start(1),
             call(
@@ -2146,7 +2149,7 @@ fn cginfo_lint2_reads_layer_button_number() {
                 vec![
                     arg(&table, "CG", "ID", s("BT.MASK")),
                     arg(&table, "CG", "FILE", s("zero_mask")),
-                    arg(&table, "CG", "E", i(0)),
+                    arg(&table, "CG", "E", i(1)),
                     arg(&table, "CG", "X", i(10)),
                     arg(&table, "CG", "Y", i(20)),
                 ],

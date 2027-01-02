@@ -968,6 +968,10 @@ pub struct Vm {
     /// 采样窗口内所有命令的调用点 `(opcode, script_id, pc) -> hits`。
     /// 只在 `prof_commands` 为真时写;用于回答“这 50 万条 LET 来自哪”。
     prof_sites: rustc_hash::FxHashMap<(u8, u32, u32), u64>,
+    /// 采样窗口内所有命令调用点的累计纳秒 `(opcode, script_id, pc) -> ns`。
+    /// 与 `prof_sites` 同一采样窗口:回答“慢的是哪个调用点”(`prof_sites`
+    /// 按命中数排序,只看它会把 `CG`/`CGACT` 这类低频重命令漏掉)。
+    prof_site_ns: rustc_hash::FxHashMap<(u8, u32, u32), u64>,
     /// `VARACT` 字符串子操作计数:[COPY, CUT, UPPER, UPPER2, LOWER, LOWER2,
     /// HANTOZEN, ZENTOHAN]。
     varact_ops: [u64; 8],
@@ -1361,6 +1365,7 @@ impl Vm {
             restore_rows: 0,
             prof_varact_sites: BTreeMap::new(),
             prof_sites: rustc_hash::FxHashMap::default(),
+            prof_site_ns: rustc_hash::FxHashMap::default(),
             varact_ops: [0; 8],
             varact_bytes: 0,
             script_slot_hits: 0,
@@ -2688,6 +2693,7 @@ impl Vm {
         self.prof_calls = 0;
         self.prof_varact_sites.clear();
         self.prof_sites.clear();
+        self.prof_site_ns.clear();
         self.varact_calls = 0;
         self.varact_init_calls = 0;
         self.varact_type_calls = 0;
@@ -3781,6 +3787,41 @@ impl Vm {
         rows
     }
 
+    /// 取走采样窗口内按**累计纳秒**降序的调用点。
+    ///
+    /// 每项 `(命令名, script_id, pc, hits, 累计纳秒)`。命中数取自同一窗口的
+    /// `prof_sites`(不清空它;调用方随后仍可按命中数取 `take_profile_sites`)。
+    /// 低频但昂贵的命令(如创建字模层的 `CG`、复制大表面的 `CGACT`)只有这样
+    /// 才能从“按命中数排序”的榜单里露出来。
+    pub fn take_profile_sites_by_time(
+        &mut self,
+        limit: usize,
+    ) -> Vec<(String, u32, u32, u64, u64)> {
+        let mut rows: Vec<(String, u32, u32, u64, u64)> = self
+            .prof_site_ns
+            .iter()
+            .map(|(&(opcode, script, pc), &ns)| {
+                let name = self
+                    .tables
+                    .boot
+                    .yscm
+                    .command(opcode)
+                    .map(|decl| decl.name.clone())
+                    .unwrap_or_else(|| format!("#{opcode}"));
+                let hits = self
+                    .prof_sites
+                    .get(&(opcode, script, pc))
+                    .copied()
+                    .unwrap_or(0);
+                (name, script, pc, hits, ns)
+            })
+            .collect();
+        rows.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.0.cmp(&b.0)));
+        rows.truncate(limit);
+        self.prof_site_ns.clear();
+        rows
+    }
+
     /// 编译器表回退源是否在位(诊断)。
     pub fn has_aux_source(&self) -> bool {
         self.aux.is_some()
@@ -4173,6 +4214,15 @@ impl Vm {
             let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
             if let Some(slot) = self.prof_ns.get_mut(cmd.opcode as usize) {
                 *slot = slot.saturating_add(ns.saturating_mul(rate));
+            }
+            if let Some(slot) = self
+                .prof_site_ns
+                .get_mut(&(cmd.opcode, st.script_id, cmd.pc))
+            {
+                *slot = slot.saturating_add(ns.saturating_mul(rate));
+            } else {
+                self.prof_site_ns
+                    .insert((cmd.opcode, st.script_id, cmd.pc), ns.saturating_mul(rate));
             }
         }
         out

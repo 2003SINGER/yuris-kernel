@@ -2322,6 +2322,19 @@ impl App {
                 ns as f64 / hits.max(1) as f64 / 1000.0
             );
         }
+        for (name, script, pc, hits, ns) in self.engine.take_profile_sites_by_time(6) {
+            let line = self
+                .engine
+                .script_position(script, pc)
+                .map(|line| format!(" line {line}"))
+                .unwrap_or_default();
+            host_line!(
+                "  [site-time] {name} {} pc{pc}{line} {:.1}ms ({:.1}%) hits={hits}",
+                self.engine.script_name(script),
+                ns as f64 / 1e6,
+                ns as f64 * 100.0 / total_ns.max(1) as f64,
+            );
+        }
         for (name, script, pc, hits) in self.engine.take_profile_sites(5) {
             let line = self
                 .engine
@@ -2487,6 +2500,19 @@ impl App {
             ops[6],
             ops[7]
         );
+        // 按耗时找调用点(低频但昂贵的 CG/CGACT 只有这里能露出来)。
+        for (name, script, pc, hits, ns) in self.engine.take_profile_sites_by_time(10) {
+            let line = self
+                .engine
+                .script_position(script, pc)
+                .map(|line| format!(" line {line}"))
+                .unwrap_or_default();
+            host_line!(
+                "  [site-time] {name} {} pc{pc}{line} {:.1}ms hits={hits}",
+                self.engine.script_name(script),
+                ns as f64 / 1e6,
+            );
+        }
         // 调用点:回答“这 50 万条 LET 到底来自哪”。
         for (name, script, pc, hits) in self.engine.take_profile_sites(10) {
             let line = self

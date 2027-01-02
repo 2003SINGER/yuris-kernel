@@ -2815,8 +2815,14 @@ pub(crate) fn emote_external_maps(
         let mut missing_assets: Vec<Vec<u8>> = Vec::new();
         {
             let mut seen: std::collections::BTreeSet<&[u8]> = std::collections::BTreeSet::new();
+            let lazy_state = self.state.as_ref();
             for layer in &frame.layers {
                 if layer.emote {
+                    continue;
+                }
+                // 延后解码层(CG[FILE,E=0])的资产不在本帧预热:它没有
+                // 表面/绘制引用;首次 CGACT 读取时 materialize_lazy 再解码。
+                if lazy_state.is_some_and(|state| state.borrow().is_lazy_layer(&layer.id)) {
                     continue;
                 }
                 if let TextureRef::Asset(key) = &layer.texture {
@@ -4178,6 +4184,14 @@ pub(crate) fn emote_external_maps(
         self.vm
             .as_mut()
             .map(|vm| vm.take_profile_sites(limit))
+            .unwrap_or_default()
+    }
+
+    /// 取走按累计耗时降序的命令调用点(见 `Vm::take_profile_sites_by_time`)。
+    pub fn take_profile_sites_by_time(&mut self, limit: usize) -> Vec<(String, u32, u32, u64, u64)> {
+        self.vm
+            .as_mut()
+            .map(|vm| vm.take_profile_sites_by_time(limit))
             .unwrap_or_default()
     }
 

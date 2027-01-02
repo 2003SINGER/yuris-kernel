@@ -115,6 +115,21 @@ impl Vm {
                             if let Some(slot) = self.prof_ns.get_mut(usize::from(opcode)) {
                                 *slot = slot.saturating_add(ns.saturating_mul(rate));
                             }
+                            let key = (opcode, script_id, pc);
+                            let ns = ns.saturating_mul(rate);
+                            if let Some(slot) = self.prof_site_ns.get_mut(&key) {
+                                *slot = slot.saturating_add(ns);
+                            } else {
+                                self.prof_site_ns.insert(key, ns);
+                            }
+                        }
+                        if profile_started.is_some() {
+                            if let Some(opcode) = plan.opcodes.get(ir as usize).copied() {
+                                *self
+                                    .prof_sites
+                                    .entry((opcode, script_id, pc))
+                                    .or_insert(0) += 1;
+                            }
                         }
                         self.plan_last = Some((script_id, plan));
                         return out;
@@ -435,6 +450,21 @@ impl Vm {
                 let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 if let Some(slot) = self.prof_ns.get_mut(usize::from(opcode)) {
                     *slot = slot.saturating_add(ns.saturating_mul(rate));
+                }
+                let key = (opcode, script_id, pc);
+                let ns = ns.saturating_mul(rate);
+                if let Some(slot) = self.prof_site_ns.get_mut(&key) {
+                    *slot = slot.saturating_add(ns);
+                } else {
+                    self.prof_site_ns.insert(key, ns);
+                }
+            }
+            if profile_started.is_some() {
+                if let Some(opcode) = opcode {
+                    *self
+                        .prof_sites
+                        .entry((opcode, script_id, pc))
+                        .or_insert(0) += 1;
                 }
             }
             executed += 1;

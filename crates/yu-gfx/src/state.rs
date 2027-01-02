@@ -419,6 +419,14 @@ pub struct GfxState {
     pointer: (i64, i64),
     /// 共享 CPU 表面存储(GfxState 与 SurfaceSession/呈现共用同一份像素)。
     surface_store: std::rc::Rc<std::cell::RefCell<crate::surface_store::SurfaceStore>>,
+    /// **延后解码**的图像层:`层 -> CG[FILE] 资产 key`。
+    ///
+    /// `CG[ID, FILE, E=0]` 只声明一个隐藏图层时,官方语义只要求它能被后续
+    /// `CGACT` 读取/加工;若在命令时刻就把整张 PNG 解码进 SurfaceStore,
+    /// 全角文字初始化(一次创建 `TX.1.*`/`TX.2.*` 共 180 个 720×400 字模层)
+    /// 会同步解码 127 张图、阻塞约 130ms。这里先只建节点,首次真正需要
+    /// 表面像素(COPY/SIZE/ROTATION/TEXT/... 或可见合成回退)时再解码。
+    lazy_assets: FxHashMap<LayerId, Vec<u8>>,
     /// 生产路径的表面会话(资产/文字/根组物化);命令时刻直接调用其能力。
     surface_session:
         Option<std::rc::Rc<std::cell::RefCell<crate::surface_session::SurfaceSession>>>,
@@ -683,6 +691,7 @@ impl GfxState {
             surface_store: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::surface_store::SurfaceStore::new(),
             )),
+            lazy_assets: FxHashMap::default(),
             surface_session: None,
             surface_perf: false,
         };
@@ -1060,6 +1069,43 @@ impl GfxState {
         }
     }
 
+    /// 该层是否仍是「只建了节点、尚未解码资产」的延后层。
+    ///
+    /// 引擎的 tick 末尾资产预热(`Engine::tick`)用它跳过隐藏且本帧未使用的
+    /// 层;否则预热会把延后解码又变成同帧同步解码。
+    pub fn is_lazy_layer(&self, layer: &LayerId) -> bool {
+        self.lazy_assets.contains_key(layer)
+    }
+
+    /// 把延后层的资产表面真正建出来(首次需要像素/尺寸时)。
+    ///
+    /// 只移除延后标记并调用正常创建路径(内部 `ensure_asset_shared` 解码);
+    /// 资产缺失时行为与旧的立即创建完全一致(1×1 透明表面)。
+    fn materialize_lazy(&mut self, layer: &LayerId) {
+        let Some(key) = self.lazy_assets.remove(layer) else {
+            return;
+        };
+        self.surface_create(
+            layer,
+            crate::surface::SurfaceBase::Asset {
+                key,
+                format: ImageFormat::Png,
+            },
+            None,
+            None,
+        );
+    }
+
+    fn materialize_source(&mut self, source: &crate::surface::SurfaceSource) {
+        use crate::surface::SurfaceSource;
+        match source {
+            SurfaceSource::Layer(layer)
+            | SurfaceSource::Group(layer)
+            | SurfaceSource::Screen(layer) => self.materialize_lazy(layer),
+            _ => {}
+        }
+    }
+
     fn surface_materialize_if(&mut self, needed: bool) {
         if !needed {
             return;
@@ -1141,6 +1187,7 @@ impl GfxState {
         fill: Option<[u8; 4]>,
     ) {
         use crate::surface::{kind, SurfaceBase};
+        self.lazy_assets.remove(layer);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(layer)
             || (matches!(base, SurfaceBase::Screen) && self.surface_pending_root());
@@ -1163,6 +1210,7 @@ impl GfxState {
         fill: Option<[u8; 4]>,
     ) {
         use crate::surface::{kind, SurfaceBase};
+        self.lazy_assets.remove(layer);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(layer)
             || (matches!(base, SurfaceBase::Screen) && self.surface_pending_root());
@@ -1185,6 +1233,8 @@ impl GfxState {
         fill: Option<[u8; 4]>,
     ) {
         use crate::surface::kind;
+        self.materialize_lazy(layer);
+        self.materialize_source(&source);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed =
             self.surface_pending_layer(layer) || self.surface_pending_source(&source);
@@ -1201,6 +1251,7 @@ impl GfxState {
 
     fn surface_clear(&mut self, layer: &LayerId) {
         use crate::surface::kind;
+        self.materialize_lazy(layer);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(layer);
         self.surface_materialize_if(needed);
@@ -1210,6 +1261,8 @@ impl GfxState {
 
     fn surface_destroy(&mut self, layer: &LayerId) {
         use crate::surface::kind;
+        // 延后层从未解码过:直接丢弃标记,不付解码成本。
+        self.lazy_assets.remove(layer);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(layer);
         self.surface_materialize_if(needed);
@@ -1226,6 +1279,9 @@ impl GfxState {
         kind: CopyKind,
     ) {
         use crate::surface::kind as surf_kind;
+        // COPY 读源层当前表面 / 写目标表面:两者都必须先有真实像素。
+        self.materialize_lazy(dest);
+        self.materialize_source(&source);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed =
             self.surface_pending_layer(dest) || self.surface_pending_source(&source);
@@ -1253,6 +1309,15 @@ impl GfxState {
         params: crate::surface::ImageParams,
     ) {
         use crate::surface::kind;
+        // 图像加工读/写层表面:延后层首次参与即在此解码。
+        self.materialize_lazy(target);
+        self.materialize_source(&source);
+        if let Some(source) = &source2 {
+            self.materialize_source(source);
+        }
+        if let Some(source) = &source3 {
+            self.materialize_source(source);
+        }
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(target)
             || self.surface_pending_source(&source)
@@ -1309,6 +1374,7 @@ impl GfxState {
 
     fn surface_text(&mut self, target: &LayerId, draw: &TextDraw) {
         use crate::surface::kind;
+        self.materialize_lazy(target);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(target);
         self.surface_materialize_if(needed);
@@ -1324,6 +1390,7 @@ impl GfxState {
 
     fn surface_text_glyph_rotation(&mut self, target: &LayerId, glyph: &TextGlyph, rotation: i64) {
         use crate::surface::kind;
+        self.materialize_lazy(target);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(target);
         self.surface_materialize_if(needed);
@@ -1341,6 +1408,8 @@ impl GfxState {
 
     fn surface_swap(&mut self, a: &LayerId, b: &LayerId, mode: i64) {
         use crate::surface::kind;
+        self.materialize_lazy(a);
+        self.materialize_lazy(b);
         let started = self.surface_perf.then(std::time::Instant::now);
         let needed = self.surface_pending_layer(a) || self.surface_pending_layer(b);
         self.surface_materialize_if(needed);
@@ -3813,6 +3882,14 @@ impl GfxState {
         let existing_node = self.nodes.get(&parsed.path);
         let existing = existing_node.map(|n| n.layer.is_group());
         let existing_rect = existing_node.and_then(|n| n.layer.display_rect);
+        // `CG[ID, FILE, E=0]` 新建的隐藏图层先只建节点,不立即解码整张图。
+        // 全角字模初始化一次创建 180 个 720×400 字模层,若同步解码会阻塞
+        // ~130ms;这些层绝大多数要到首次 COPY/加工时才真正需要像素。
+        // 可见层(E≠0)仍走原路径,避免改变正常加载/合成时序。
+        let want_lazy = existing.is_none()
+            && !dir_shaped_file
+            && matches!(file, Some(TextureRef::Asset(_)))
+            && find_int(&params, "E") == Some(0);
         if is_dir {
             if existing == Some(false) {
                 self.push_diag(
@@ -3869,7 +3946,9 @@ impl GfxState {
         if let Some(TextureRef::Asset(key)) = &file {
             // `preloaded` 只做"本 tick 已登记"去重;先 `contains` 再插,
             // 否则每次 `CG[FILE]` 重复声明都要 clone 一次 key。
-            if !key.is_empty() && !self.preloaded.contains(key) {
+            // 延后层不预载:它本帧不参与绘制/加工,预载会立刻把延后解码
+            // 变回同帧同步解码;首次需要表面时由 materialize_lazy 解码。
+            if !want_lazy && !key.is_empty() && !self.preloaded.contains(key) {
                 self.preloaded.insert(key.clone());
                 self.preload_pending.insert(key.clone());
             }
@@ -3923,7 +4002,11 @@ impl GfxState {
                 self.create_image(&parsed.path, TextureRef::SolidBlack1x1, None);
             } else {
                 let texture = file.clone().expect("file checked above");
-                self.create_image_with_blank(&parsed.path, texture, None, dir_shaped_file);
+                if want_lazy {
+                    self.create_image_lazy(&parsed.path, texture);
+                } else {
+                    self.create_image_with_blank(&parsed.path, texture, None, dir_shaped_file);
+                }
             }
         } else if let Some(texture) = file {
             // **立绘差分切换的路径**:`CG[FILE=…]` 对已存在的层换图。
@@ -6190,6 +6273,56 @@ impl GfxState {
             extra: BTreeMap::new(),
         };
         self.insert_node(path, layer);
+    }
+
+    /// 新建**延后解码**的图像层:`CG[ID, FILE, E=0]` 的热路径。
+    ///
+    /// 不创建 SurfaceStore 表面(因此不解码 PNG);节点仍带 `TextureRef::Asset`,
+    /// 可见合成/GPU 绘制可走资产纹理,首次 `CGACT` 读/写表面时由
+    /// `materialize_lazy` 创建。只在资产文件、新层且命令参数显式 `E=0` 时使用。
+    fn create_image_lazy(&mut self, path: &LayerId, texture: TextureRef) {
+        let key = match &texture {
+            TextureRef::Asset(key) => key.clone(),
+            _ => {
+                self.create_image_with_blank(path, texture, None, false);
+                return;
+            }
+        };
+        if self.nodes.contains_key(path) {
+            return;
+        }
+        let size = self.asset_sizes.get(&key).copied();
+        self.missing_cg_reported.remove(path);
+        self.transition_mask_base.remove(path);
+        self.transition_mask_transform.remove(path);
+        self.ensure_parents(path);
+        let layer = Layer {
+            id: path.clone(),
+            seq: self.next_seq(),
+            z: 0,
+            alpha: 256,
+            blend: BlendMode::Normal,
+            visible: true,
+            emote: false,
+            kind: LayerKind::Image { size },
+            texture,
+            display_rect: None,
+            fill: None,
+            parts: Vec::new(),
+            transform: Default::default(),
+            mask: None,
+            transition: None,
+            clip: None,
+            tex: 0,
+            alpha_aware: false,
+            movie: None,
+            status: LayerStatus::Executable,
+            texture_status: LayerStatus::Executable,
+            param_status: LayerStatus::Executable,
+            extra: BTreeMap::new(),
+        };
+        self.insert_node(path, layer);
+        self.lazy_assets.insert(path.clone(), key);
     }
 
     /// 补齐父路径。迭代向上收集缺失祖先后从上往下建,避免深路径递归爆栈。
